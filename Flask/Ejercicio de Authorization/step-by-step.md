@@ -6,6 +6,30 @@ Guía para construir desde cero un proyecto de este tipo: Flask + SQLAlchemy + P
 
 ---
 
+## Tabla de contenido
+
+- [Nombres de ejemplo de esta guía (reemplázalos por los de tu dominio)](#nombres-de-ejemplo-de-esta-guía-reemplázalos-por-los-de-tu-dominio)
+- [0. Principios que guían toda la guía](#0-principios-que-guían-toda-la-guía)
+- [1. Preparación del entorno](#1-preparación-del-entorno)
+- [2. Piezas base (sin dependencias entre sí)](#2-piezas-base-sin-dependencias-entre-sí)
+- [3. Capa de infraestructura de base de datos (`infrastructure/db.py`)](#3-capa-de-infraestructura-de-base-de-datos-infrastructuredbpy)
+- [4. Capa de modelos (`models/`)](#4-capa-de-modelos-models)
+- [4.1 Migraciones con Alembic (el esquema de la base de datos con control de versiones)](#41-migraciones-con-alembic-el-esquema-de-la-base-de-datos-con-control-de-versiones)
+- [5. Capa de DTOs (`dtos/`)](#5-capa-de-dtos-dtos)
+- [6. Protocolos / puertos (`services/protocols.py`)](#6-protocolos--puertos-servicesprotocolspy)
+- [7. Adaptadores concretos (`infrastructure/`)](#7-adaptadores-concretos-infrastructure)
+- [8. Capa de repositorios (`repositories/`)](#8-capa-de-repositorios-repositories)
+- [9. Capa de servicios (`services/`)](#9-capa-de-servicios-services)
+- [10. Guard de autenticación/autorización (`routes/decorators.py`)](#10-guard-de-autenticaciónautorización-routesdecoratorspy)
+- [11. Capa de rutas (`routes/`)](#11-capa-de-rutas-routes)
+- [12. Composition root (`app.py`): versión final](#12-composition-root-apppy-versión-final)
+- [13. Bootstrap del primer admin](#13-bootstrap-del-primer-admin)
+- [14. Verificación y orden de pruebas manuales](#14-verificación-y-orden-de-pruebas-manuales)
+- [15. Checklist final de buenas prácticas](#15-checklist-final-de-buenas-prácticas)
+- [Orden resumido de construcción (para consulta rápida)](#orden-resumido-de-construcción-para-consulta-rápida)
+
+---
+
 ## Nombres de ejemplo de esta guía (reemplázalos por los de tu dominio)
 
 La guía enseña una **estructura** que sirve para cualquier proyecto. Para poder dar pasos concretos usa cuatro entidades de ejemplo. Cada una representa un **papel**; en tu proyecto les pones el nombre que corresponda.
@@ -34,6 +58,52 @@ La guía enseña una **estructura** que sirve para cualquier proyecto. Para pode
 - **D (Dependency Inversion):** los servicios dependen de protocolos, nunca de Werkzeug, PyJWT ni Flask. Solo `app.py` conoce las clases concretas.
 - Regla de dependencias (siempre hacia adentro): `routes → services → repositories → models`. Una capa nunca importa de una capa superior.
 - Nunca confiar en el cliente: lo que el servidor puede calcular o decidir (rol, `actor_id`, totales, precios) jamás se acepta en el body.
+
+### Mapa del proyecto: dónde estás en cada sección
+
+Consulta este mapa cuando no sepas "dónde encaja" lo que estás escribiendo. Cada recuadro es una carpeta o archivo; el número es la sección de la guía donde se construye. Las flechas `▼` indican **quién llama a quién** en una petición real.
+
+```
+ Cliente (Postman / navegador)
+        │  petición HTTP (JSON)
+        ▼
+┌──────────────────────────────────────────────────────────────┐
+│ routes/                                  secciones 10 y 11   │
+│   Recibe la petición, valida el body con DTOs (sección 5),   │
+│   exige login/rol con el guard (10) y llama al servicio.     │
+└──────────────────────────────────────────────────────────────┘
+        │ llama
+        ▼
+┌──────────────────────────────────────────────────────────────┐
+│ services/                                     sección 9      │
+│   Lógica de negocio. AQUÍ se escribe el                      │
+│   `with uow_factory() as uow:` que abre la transacción.      │
+└──────────────────────────────────────────────────────────────┘
+        │ usa                                   │ usa (solo protocolos)
+        ▼                                       ▼
+┌─────────────────────────────┐   ┌────────────────────────────────┐
+│ repositories/    sección 8  │   │ services/protocols.py  sec. 6  │
+│  UnitOfWork + un            │   │  PasswordHasher, TokenSigner,  │
+│  repositorio por entidad    │   │  TokenVerifier (los "contratos")│
+└─────────────────────────────┘   └────────────────────────────────┘
+        │ SQLAlchemy                            │ los cumplen
+        ▼                                       ▼
+┌─────────────────────────────┐   ┌────────────────────────────────┐
+│ models/          sección 4  │   │ infrastructure/        sec. 7  │
+│  una clase por tabla        │   │  WerkzeugPasswordHasher,       │
+│  + infrastructure/db.py (3) │   │  JwtSigner, JwtVerifier        │
+│  + Alembic (4.1)            │   └────────────────────────────────┘
+└─────────────────────────────┘
+        │
+        ▼
+   PostgreSQL
+
+ Piezas base que usan todas las capas (sección 2): exceptions.py, roles.py, token_type.py
+ Composition root: app.py (secciones 7, 8 y 12) crea los objetos concretos y se los entrega
+                   a cada capa. Es el único archivo que conoce las clases concretas.
+```
+
+**Cómo usarlo:** al empezar una sección, ubica su recuadro. Lo que está **arriba** del recuadro es quien lo va a usar (todavía puede no existir; no pasa nada); lo que está **abajo** es de lo que depende (debe estar terminado). Por eso la guía se construye de abajo hacia arriba: base, base de datos, modelos, DTOs, protocolos, adaptadores, repositorios, servicios, guard, rutas y, al final, la composición en `app.py`.
 
 ---
 
@@ -181,13 +251,32 @@ Se construyen primero porque todas las capas las usan.
 
 1. **`roles.py`:** una clase que hereda de `StrEnum` con los roles (ej. `ADMIN = "admin"`, `USER = "user"`). Es la única fuente de verdad; nunca escribir strings de rol a mano en otro lado. Al ser `StrEnum`, el miembro se compara y serializa como su string.
 2. **`token_type.py`:** `StrEnum` con `ACCESS` y `REFRESH` (valores `"access"` / `"refresh"`), usado en el claim `type` del JWT.
-3. **`exceptions.py`:** jerarquía de excepciones de dominio (heredan de `Exception`, no necesitan imports). Una clase base `AppError` que lleve `message` y `status_code`. Derivar:
-   - `NotFoundError` (404), `ConflictError` (409), y un error de validación propio si lo necesitas (400/422; ponle un nombre distinto a `pydantic.ValidationError` para no confundirlos).
-   - `AuthenticationError` (401) → `InvalidCredentialsError` (login) e `InvalidTokenError` (token ausente/inválido).
-   - `AuthorizationError` (403) (token válido, rol insuficiente).
-   - `ConfigurationError` (para `.env` mal configurado).
-   - Mensajes **genéricos a propósito** en autenticación (no revelar si falló el usuario o la contraseña).
-   - Ojo con los nombres: PyJWT también tiene una `InvalidTokenError` (en `jwt`). Por eso en el adaptador JWT se importa el módulo (`import jwt`) y se accede como `jwt.PyJWTError`, para no mezclarla con la de dominio.
+3. **`exceptions.py`:** crea el archivo en la raíz. No necesita imports. Escribe las clases **en este orden** (cada hija debe ir después de su padre; si no, `NameError`). Todas se escriben a nivel de módulo, sin sangría, y cada una lleva dos atributos de clase: `status_code` (el código HTTP, un `int`) y `message` (el texto que verá el cliente).
+
+   | Orden | Clase | Hereda de | `status_code` | `message` (ejemplo) | Quién la lanza |
+   |---|---|---|---|---|---|
+   | 1 | `AppError` | `Exception` | 500 | `"Error interno de la aplicación."` | Nadie directamente: es la base. El manejador de errores (sección 11) atrapa **todas** las que heredan de ella |
+   | 2 | `NotFoundError` | `AppError` | 404 | `"Registro no encontrado."` | Repositorios (`get_by_id`, `get_by_username`, `get_by_jti`) y `DocumentService.get_by_id` |
+   | 3 | `ConflictError` | `AppError` | 409 | `"El recurso entra en conflicto con uno existente."` | Repositorios, al fallar un `flush` por valor duplicado o FK |
+   | 4 | `AuthenticationError` | `AppError` | 401 | `"No autenticado."` | Nadie directamente: agrupa los errores de autenticación |
+   | 5 | `InvalidCredentialsError` | `AuthenticationError` | (hereda 401) | `"Credenciales inválidas."` | `AuthenticationService.login`: usuario inexistente **o** contraseña incorrecta (mismo mensaje en ambos) |
+   | 6 | `InvalidTokenError` | `AuthenticationError` | (hereda 401) | `"Token inválido o expirado."` | `JwtVerifier.decode`, `AuthenticationGuard`, `AuthenticationService.refresh` y `logout` |
+   | 7 | `AuthorizationError` | `AppError` | 403 | `"No tiene permisos para realizar esta acción."` | `AuthenticationGuard.require_role` (token válido, rol insuficiente) |
+   | 8 | `ConfigurationError` | `Exception` (**no** `AppError`) | — | — | `app.py`, al leer un `.env` mal configurado. No es un error HTTP: no lleva `status_code` ni `message` |
+
+   Cómo escribir cada clase (ejemplo con la fila 2, en palabras):
+   1. Una línea `class NotFoundError(AppError):` (el padre entre paréntesis).
+   2. Debajo, con 4 espacios de sangría, `status_code = 404`.
+   3. Debajo, con la misma sangría, `message = "Registro no encontrado."`.
+   4. Las filas 5 y 6 **solo** llevan `message`: el `status_code` lo heredan de `AuthenticationError`. Una clase sin atributos propios necesita `pass` en su cuerpo; si lleva `message`, no hace falta.
+
+   Notas:
+   - La clase `AppError` es la única que declara los dos atributos con valor por defecto; las demás cambian lo que necesiten.
+   - **Mensajes genéricos a propósito** en autenticación: no revelar si falló el usuario o la contraseña.
+   - Un error de validación de negocio (400/422) es opcional; si lo creas, dale un nombre distinto a `pydantic.ValidationError` (por ejemplo `BusinessValidationError`) para no confundirlos.
+   - PyJWT también tiene una `InvalidTokenError` (en `jwt`). Por eso en el adaptador JWT se importa el módulo (`import jwt`) y se accede como `jwt.PyJWTError`, para no mezclarla con la de dominio.
+
+   **Verificación:** desde la raíz, `python -c "from exceptions import NotFoundError, ConflictError, InvalidCredentialsError, InvalidTokenError, AuthorizationError, ConfigurationError; print(InvalidCredentialsError.status_code, InvalidTokenError.message)"` debe imprimir `401 Token inválido o expirado.`
 
 ---
 
@@ -1506,9 +1595,26 @@ Módulos propios:
 | Elemento | Detalle |
 |---|---|
 | Atributo de clase `updatable` | `frozenset({"name", "price"})`: las únicas columnas que se pueden modificar |
-| Constructor `__init__(self, session: Session) -> None` | Un solo parámetro. Llama al constructor del padre con `session` y la clase `Item`, en ese orden |
+| Constructor `__init__(self, session: Session) -> None` | Un solo parámetro además de `self`. Su cuerpo es una sola línea que ejecuta el constructor del padre (explicada abajo) |
 
-El constructor recibe **solo** la sesión: es lo que el `UnitOfWork` le va a pasar, sin saber qué modelo maneja cada repositorio.
+**El constructor es obligatorio en cada repositorio hijo** (Archivos 2, 3, 4 y 5): `ItemRepository`, `ActorRepository`, `RefreshTokenRepository` y `DocumentRepository` **cada uno lleva su propio `__init__`**. Si lo omites, el código no falla al escribirlo, pero falla al usarlo con `TypeError: ... missing 1 required positional argument: 'model'`.
+
+**Cómo se escribe el constructor, paso a paso.**
+
+*Qué pasa sin él.* `ItemRepository` hereda de `BaseRepository`, y el constructor de `BaseRepository` (Archivo 1, paso 4) pide **dos** datos: `session` y `model`. Si en `ItemRepository` no escribes constructor, Python usa el del padre tal cual, y quien cree un `ItemRepository` tendría que pasar los dos datos. Pero el `UnitOfWork` (Archivo 6) solo tiene la sesión: él no sabe qué modelo maneja cada repositorio. Por eso cada repositorio hijo escribe su propio constructor con **un solo parámetro** (la sesión) y pone él mismo el segundo dato: su modelo.
+
+*Qué hace la línea del cuerpo.* Usa `super()`, que significa "la clase padre" (aquí, `BaseRepository`). Con `super().__init__(...)` ejecutas el constructor del padre, el que guarda `self._session` y `self._model`. Se le pasan **dos argumentos posicionales, en este orden**:
+
+| Posición | Qué se pasa | De dónde sale |
+|---|---|---|
+| 1 | `session` | El parámetro que recibió el constructor de `ItemRepository` |
+| 2 | `Item` | La **clase** del modelo, sin paréntesis (por eso se importó arriba: `from models.item_model import Item`). Es un valor fijo: este repositorio siempre maneja `Item` |
+
+*Cómo encajan los nombres.* Los argumentos entran en el mismo orden que los parámetros del padre: `session` → `session` y `Item` → `model`. (`self` no se escribe: `super()` lo pasa solo.)
+
+*Qué cambia para quien lo usa.* Quien crea el repositorio escribe `ItemRepository(session)` y listo; el modelo ya va dentro. Los demás repositorios (Archivos 3, 4 y 5) se escriben igual y solo cambia la clase del segundo argumento (`Actor`, `RefreshToken`, `Document`).
+
+*Cómo comprobarlo.* Después de crear `repo = ItemRepository(session)`, `repo._model is Item` debe dar `True`. Si da error, revisa el orden de los dos argumentos.
 
 **Pruébalo ahora.** Crea `check_repositories.py` en la **raíz** (junto a `app.py`). Necesita las tablas creadas. De arriba hacia abajo:
 
@@ -1553,7 +1659,7 @@ Módulos propios:
 | Elemento | Detalle |
 |---|---|
 | Atributo `updatable` | `frozenset({"username", "password"})`. **Nunca** `role`: así ningún `update` puede escalar privilegios |
-| Constructor `__init__(self, session: Session) -> None` | Igual que el de `ItemRepository`, pero con la clase `Actor` |
+| Constructor `__init__(self, session: Session) -> None` | **No lo omitas.** Mismos pasos que en `ItemRepository` (Archivo 2): un parámetro `session` y una línea que ejecuta `super().__init__` con dos argumentos, `session` y la clase `Actor` (sin paréntesis) |
 | Método `get_by_username(self, username: str) -> Actor` | Ejecuta `select(Actor).where(Actor.username == username)` y toma `scalar_one_or_none()`. Si es `None`, lanza `NotFoundError()`; si no, lo devuelve |
 
 Este repositorio **solo informa** que el actor no existe. Que "usuario inexistente" se trate igual que "contraseña incorrecta" lo decide el servicio de autenticación (sección 9), no esta capa.
@@ -1594,7 +1700,7 @@ Módulos propios:
 | Elemento | Detalle |
 |---|---|
 | Atributo `updatable` | `frozenset({"revoked"})` |
-| Constructor | Igual que los anteriores, con `RefreshToken` |
+| Constructor `__init__(self, session: Session) -> None` | **No lo omitas.** Mismos pasos que en `ItemRepository` (Archivo 2), con la clase `RefreshToken` como segundo argumento de `super().__init__` |
 | `get_by_jti(self, jti: str) -> RefreshToken` | Igual que `get_by_username`, pero filtrando por `RefreshToken.jti`. Lanza `NotFoundError()` si no existe |
 | `revoke_all_for_actor(self, actor_id: int) -> None` | Revoca de una sola vez todos los tokens de un actor (se usa cuando se detecta que un refresh token se reutilizó) |
 
@@ -1642,7 +1748,7 @@ Módulos propios:
 |---|---|
 | Atributo `load_options` | `(selectinload(Document.document_lines),)`. **Lleva coma final**: es una tupla de un elemento. Sin esto, convertir el documento a DTO después de cerrar la sesión falla con `DetachedInstanceError` al leer las líneas |
 | Atributo `updatable` | `frozenset({"number", "created_date", "description"})`: solo columnas simples (nunca `total_amount` ni las líneas: los documentos son inmutables) |
-| Constructor | Igual que los anteriores, con `Document` |
+| Constructor `__init__(self, session: Session) -> None` | **No lo omitas.** Mismos pasos que en `ItemRepository` (Archivo 2), con la clase `Document` como segundo argumento de `super().__init__` |
 | `get_by_actor_id(self, actor_id: int) -> list[Document]` | `select(Document)` con `.where(Document.actor_id == actor_id)` y `.options(*self.load_options)`; devuelve `.scalars().all()` convertido a `list`. Una lista vacía es válido: **no** lanza `NotFoundError` |
 
 `selectinload(Document.document_lines)` recibe el atributo de relación definido en el modelo (sección 4); el nombre debe coincidir exactamente.
@@ -1675,21 +1781,109 @@ Módulos propios:
 - `from repositories.item_repository import ItemRepository`
 - `from repositories.refresh_token_repository import RefreshTokenRepository`
 
-**2. La clase `UnitOfWork`.** Es un *context manager* (se usa con `with`): Python llama a `__enter__` al entrar al bloque y a `__exit__` al salir, aunque haya una excepción.
+**2. Qué es la clase `UnitOfWork` y cómo se va a usar.** Antes de escribirla, mira cómo la va a usar un servicio (sección 9). Es un bloque `with`:
 
-| Método | Parámetros | Devuelve | Qué hace, en orden |
-|---|---|---|---|
-| `__init__` | `self`, `session_factory: sessionmaker[Session]` | `None` | Guarda la fábrica en `self._session_factory` y pone `self._session = None`. **No abre sesión todavía** |
-| `__enter__` | `self` | `UnitOfWork` | (1) `self._session = self._session_factory()`. (2) Crea un repositorio por entidad, **pasándole esa misma sesión**, y los expone como atributos `self.items`, `self.actors`, `self.documents`, `self.refresh_tokens`. (3) Devuelve `self` |
-| `__exit__` | `self`, `exc_type`, `exc`, `tb` | `None` | (1) Si `exc_type` **no** es `None`, `self._session.rollback()`. (2) **Siempre** `self._session.close()`: ponlo en un `finally` para que se cierre aunque el `rollback` falle |
-| `commit` | `self` | `None` | `self._session.commit()` |
-| `rollback` | `self` | `None` | `self._session.rollback()` |
+| Línea | Qué ocurre |
+|---|---|
+| `with uow_factory() as uow:` | (a) `uow_factory()` crea un `UnitOfWork` nuevo. (b) Python ejecuta su método `__enter__`. (c) Lo que `__enter__` **devuelve** queda guardado en la variable `uow` |
+| Las líneas con sangría dentro del `with` | El servicio trabaja con `uow.items`, `uow.actors`, etc., y llama a `uow.commit()` si quiere guardar |
+| Al terminar el bloque | Python ejecuta el método `__exit__`, **siempre**: tanto si el bloque terminó bien como si hubo una excepción |
 
-Detalles que importan:
+**Dónde va ese `with`:** en el **servicio** (sección 9), no en esta clase. En esta sección solo escribes `UnitOfWork`; el `with` lo escribirás cuando hagas los servicios. Mientras tanto, solo lo usa tu script de prueba `check_repositories.py`. Así se reparte el trabajo en una petición:
 
-- Los cuatro parámetros de `__exit__` son los que Python pasa siempre: tipo, valor y traza de la excepción (los tres son `None` si no hubo error). Aunque `exc` y `tb` no se usen, deben estar.
-- `__exit__` **no devuelve nada** (`None`), así la excepción original sigue su camino hacia el servicio y las rutas.
-- Los servicios no reciben un `UnitOfWork` ni una sesión: reciben una **`uow_factory`**, una función sin parámetros que devuelve un `UnitOfWork` nuevo. Cada `with uow_factory() as uow:` es una transacción nueva.
+```
+ Servicio (sección 9)                       UnitOfWork (la clase de este archivo)
+ ─────────────────────                      ─────────────────────────────────────
+ with uow_factory() as uow:  ─────────────► __init__ + __enter__: abre la sesión,
+                                            crea los repositorios, devuelve self
+     uow.items.create(...)   ─────────────► ItemRepository: add + flush (sin commit)
+     uow.commit()            ─────────────► commit(): confirma los cambios
+ (termina el bloque `with`)  ─────────────► __exit__: si hubo error, rollback;
+                                            siempre close() de la sesión
+```
+
+Una clase que funciona con `with` se llama *context manager* y se consigue escribiendo dos métodos con nombre fijo: `__enter__` (qué pasa al entrar) y `__exit__` (qué pasa al salir). Además, la clase lleva un constructor y dos métodos propios, `commit` y `rollback`. Se escriben **uno por uno, en este orden** (pasos 3 a 7).
+
+**3. Constructor `__init__`.**
+
+| Parámetros | Devuelve |
+|---|---|
+| `self`, `session_factory: sessionmaker[Session]` | `None` |
+
+(`sessionmaker[Session]` es solo la anotación de tipo: "una fábrica de sesiones". Por eso se importaron `Session` y `sessionmaker` arriba.)
+
+Escríbelo en este orden:
+
+1. Guarda el parámetro en un atributo: `self._session_factory = session_factory`.
+2. Crea el atributo `self._session` con el valor `None`. Todavía **no hay sesión**: se crea en `__enter__`. Se declara aquí para que el atributo exista siempre.
+
+El constructor **no abre ninguna sesión** ni crea repositorios.
+
+**4. Método `__enter__`.** Se ejecuta al entrar al `with`. Crea la sesión y los repositorios.
+
+| Parámetros | Devuelve |
+|---|---|
+| `self` | `UnitOfWork` (en la anotación `-> "UnitOfWork"` va **entre comillas**; la explicación está justo debajo de los pasos) |
+
+Escríbelo en este orden:
+
+1. **Abre la sesión:** guarda en `self._session` el resultado de **llamar** a la fábrica: `self._session_factory()` (con paréntesis; cada llamada produce una sesión nueva).
+2. **Crea los repositorios, uno por línea**, y guarda cada uno en un atributo de `self`. A **todos** se les pasa **la misma** `self._session` (comparten la transacción):
+
+   | Atributo | Se crea con |
+   |---|---|
+   | `self.items` | `ItemRepository(self._session)` |
+   | `self.actors` | `ActorRepository(self._session)` |
+   | `self.documents` | `DocumentRepository(self._session)` |
+   | `self.refresh_tokens` | `RefreshTokenRepository(self._session)` |
+
+3. **Devuelve `self`.** Es lo que queda guardado en `uow` en la línea `with ... as uow:`. Si olvidas este `return`, `uow` valdrá `None` y fallará con `AttributeError: 'NoneType' object has no attribute 'items'`.
+
+Los repositorios se crean aquí y no en el constructor porque necesitan la sesión, y la sesión no existe hasta este momento.
+
+**Por qué la anotación `-> "UnitOfWork"` lleva comillas.** Son dos cosas distintas, no las mezcles:
+
+| Qué | Qué es |
+|---|---|
+| Lo que el método **devuelve** | El objeto `self` (el paso 3 de arriba). **No** devuelve el texto `"UnitOfWork"` |
+| `-> "UnitOfWork"` | Solo una **anotación de tipo**: una nota para el editor que dice "este método devuelve un `UnitOfWork`". Python no la usa para nada al ejecutar |
+
+*Por qué entre comillas:* Python lee la línea `def __enter__(self) -> ...:` **en el momento de definir la clase**, cuando la clase `UnitOfWork` todavía se está construyendo y el nombre `UnitOfWork` aún no existe. Si lo escribes sin comillas, falla al importar el archivo con `NameError: name 'UnitOfWork' is not defined`. Con comillas, Python lo guarda como texto y el editor lo resuelve después, cuando la clase ya existe. (Esto solo pasa cuando un método menciona **su propia clase** en una anotación; en los demás archivos de la sección no hace falta.)
+
+*Cómo comprobarlo:* escribe `-> UnitOfWork` sin comillas, importa el archivo y verás el `NameError`; vuelve a ponerlas.
+
+**5. Método `__exit__`.** Se ejecuta al salir del `with`, siempre. Descarta lo no confirmado si hubo error y cierra la sesión.
+
+| Parámetros | Devuelve |
+|---|---|
+| `self`, `exc_type`, `exc`, `tb` | `None` |
+
+Los tres últimos parámetros los pasa Python solo: el tipo de la excepción, la excepción y su traza. Si el bloque terminó sin error, los tres valen `None`. Deben estar escritos aunque no uses `exc` ni `tb`.
+
+Escríbelo en este orden:
+
+1. Abre un `try:`.
+2. Dentro del `try`, un `if exc_type is not None:` (hubo una excepción) y, dentro del `if`, `self._session.rollback()`.
+3. Debajo, al mismo nivel que el `try`, un `finally:` y, dentro, `self._session.close()`. Todo lo que está en `finally` se ejecuta **siempre**, incluso si el `rollback` fallara.
+4. **No escribas `return`.** Al devolver `None`, la excepción original sigue su camino hacia el servicio y las rutas (que la convierten en respuesta HTTP). Si `__exit__` devolviera `True`, la excepción se tragaría en silencio.
+
+**6. Método `commit`.**
+
+| Parámetros | Devuelve |
+|---|---|
+| `self` | `None` |
+
+Una sola línea: `self._session.commit()`. Es lo que llamará el servicio para confirmar los cambios.
+
+**7. Método `rollback`.**
+
+| Parámetros | Devuelve |
+|---|---|
+| `self` | `None` |
+
+Una sola línea: `self._session.rollback()`. Descarta los cambios pendientes sin esperar a salir del `with`.
+
+**Un dato para la sección 9:** los servicios no reciben un `UnitOfWork` ni una sesión: reciben una **`uow_factory`**, una función sin parámetros que devuelve un `UnitOfWork` nuevo. Cada `with uow_factory() as uow:` es una transacción nueva.
 
 **Pruébalo ahora.** Cambia `check_repositories.py` para usar el `UnitOfWork` en lugar de abrir sesiones a mano. Importa `UnitOfWork` desde `repositories.unit_of_work` y `partial` desde `functools`; crea `uow_factory = partial(UnitOfWork, session_factory)`.
 
@@ -1756,133 +1950,899 @@ Cuando termines la sección, borra `check_repositories.py` o agrégalo al `.giti
 
 ## 9. Capa de servicios (`services/`)
 
-**Objetivo:** la lógica de negocio. Cada servicio recibe sus dependencias **por constructor** (protocolos y `uow_factory`), recibe y devuelve **DTOs**, y no conoce Flask, HTTP ni PyJWT.
+**Objetivo:** la lógica de negocio. Cada servicio recibe sus dependencias **por constructor** (la `uow_factory` y los protocolos de la sección 6), recibe y devuelve **DTOs**, y no conoce Flask, HTTP, Werkzeug ni PyJWT. Aquí se escribe por fin el `with uow_factory() as uow:` que la sección 8 dejó preparado.
 
-**Antes de empezar:** secciones 5, 6, 7 y 8 terminadas.
+**Qué vas a crear en esta sección** (en este orden; cada archivo se escribe completo y se prueba antes de pasar al siguiente). Además, un script temporal `check_services.py` en la raíz, que se crea en el Archivo 1 y se amplía en cada archivo:
 
-**Patrón que repiten todos los métodos:**
-1. `with self._uow_factory() as uow:` (abre la transacción).
-2. Operar con los repositorios (`uow.actors`, `uow.items`...).
-3. `uow.commit()` si hubo cambios.
-4. Convertir a DTO con `XDTO.model_validate(objeto)` **dentro** del `with` (después de cerrar la sesión el objeto ORM ya no se puede leer) y devolverlo.
-
-**Referencias exactas**
-
-| Símbolo | Se importa desde | Uso |
+| Orden | Archivo | Qué contiene |
 |---|---|---|
-| `Callable` | `collections.abc` | Tipar `uow_factory: Callable[[], UnitOfWork]` |
-| `UnitOfWork` | `repositories.unit_of_work` | Solo para tipar |
-| `PasswordHasher`, `TokenSigner`, `TokenVerifier` | `services.protocols` | Dependencias inyectadas |
-| `Decimal` | `decimal` | `Decimal(str(item.price))` |
-| `datetime`, `timezone` | `datetime` | `datetime.fromtimestamp(exp, tz=timezone.utc)` |
-| Modelos | `models.<archivo>` | `Actor`, `Document`, `DocumentLine`, `RefreshToken`, `Item` |
-| DTOs | `dtos.<archivo>` | Entradas y salidas |
-| Excepciones | `exceptions` | `InvalidCredentialsError`, `InvalidTokenError`, `NotFoundError` |
-| `Role` | `roles` | Rol por defecto |
+| 1 | `services/item_service.py` | Clase `ItemService` |
+| 2 | `services/actor_service.py` | Clase `ActorService` |
+| 3 | `services/authentication_service.py` | Clase `AuthenticationService` |
+| 4 | `services/document_service.py` | Clase `DocumentService` |
+| 5 | `app.py` (ya existe, solo se amplía) | Los cuatro servicios instanciados |
 
-**Archivos (en `services/`), en este orden:** `item_service.py`, `actor_service.py`, `authentication_service.py`, `document_service.py`.
+**Antes de empezar:**
 
-**Paso a paso:**
+- Secciones 5, 6, 7 y 8 terminadas: existen los DTOs, `services/protocols.py`, los adaptadores, los repositorios, el `UnitOfWork` y la `uow_factory` en `app.py`.
+- Las tablas existen en PostgreSQL y están **vacías** (la limpieza de la prueba 24 de la sección 8 ya se hizo). Las pruebas de esta sección asumen una base sin ítems ni actores.
+- Existe `services/__init__.py` (aunque esté vacío).
+- `exceptions.py` (sección 2, paso 3) define estas clases, con **exactamente** estos nombres: `NotFoundError`, `ConflictError`, `InvalidCredentialsError` (hija de `AuthenticationError`, 401) e `InvalidTokenError` (hija de `AuthenticationError`, 401). Los servicios las importan con `from exceptions import ...`; si falta una, el import falla con `ImportError: cannot import name '...' from 'exceptions'`. Compruébalo con `python -c "from exceptions import NotFoundError, ConflictError, InvalidCredentialsError, InvalidTokenError"` desde la raíz: no debe imprimir nada.
 
-1. **`ItemService(uow_factory)`:**
-   - Métodos: `get_all()` → `list[ItemDTO]`; `get_by_id(item_id)` → `ItemDTO`; `create(data: ItemCreateDTO)` → `ItemDTO`; `update(item_id, data: ItemUpdateDTO)` → `ItemDTO`; `delete(item_id)` → `None`.
-   - En `create`: `Item(**data.model_dump())`. En `update`: `data.model_dump(exclude_unset=True)` y se lo pasa a `uow.items.update`.
-2. **`ActorService(uow_factory, hasher)`:**
-   - Mismos cinco métodos que el de ítems, con `ActorDTO`.
-   - `create`: construye `Actor(username=..., password=hasher.hash(data.password), role=Role.USER.value)`. El rol lo fija **el servidor**, nunca el cliente.
-   - `update`: si viene `password`, se hashea antes de guardar.
-   - **Nunca emite tokens** (otra responsabilidad).
-3. **`AuthenticationService(uow_factory, hasher, access_signer, refresh_signer, refresh_verifier)`:**
-   - `login(data: ActorLoginDTO) -> TokenDTO`:
-     1. `uow.actors.get_by_username(...)`, capturando `NotFoundError`.
-     2. `hasher.verify(data.password, actor.password)`.
-     3. Usuario inexistente y contraseña incorrecta lanzan **la misma** `InvalidCredentialsError` (mensaje genérico).
-     4. Emite el par con `_issue_tokens`.
-   - `_issue_tokens(uow, actor_id, role) -> TokenDTO` (método privado):
-     1. `access = access_signer.encode({"sub": str(actor_id), "role": role})`.
-     2. `refresh = refresh_signer.encode({"sub": str(actor_id)})`.
-     3. `decoded = refresh_verifier.decode(refresh)` para obtener `jti` y `exp`.
-     4. Guarda `RefreshToken(jti=decoded["jti"], actor_id=actor_id, expires_at=datetime.fromtimestamp(decoded["exp"], tz=timezone.utc))` con `uow.refresh_tokens.create(...)`.
-     5. Devuelve `TokenDTO(access_token=..., refresh_token=..., token_type="Bearer")`.
-   - `refresh(data: RefreshTokenDTO) -> TokenDTO` (rotación):
-     1. `refresh_verifier.decode(data.refresh_token)` (si falla: `InvalidTokenError`).
-     2. Busca el `jti` con `get_by_jti`; si no existe → `InvalidTokenError`.
-     3. Si el token ya estaba **revocado** (reutilización = posible robo): `revoke_all_for_actor(actor_id)`, **`uow.commit()` antes de lanzar** (porque `UnitOfWork.__exit__` hace rollback ante cualquier excepción) y lanza `InvalidTokenError`.
-     4. Si es válido: lo marca como revocado, busca al usuario (si no existe → `InvalidTokenError`) y emite un par nuevo con `_issue_tokens`; `commit`.
-   - `logout(data: RefreshTokenDTO) -> None`: decodifica, revoca ese `jti`, `commit`; `jti` desconocido = no hace nada (idempotente).
-4. **`DocumentService(uow_factory)`:**
-   - `create(actor_id: int, data: DocumentCreateDTO) -> DocumentDTO`, **una sola transacción**:
-     1. Por cada detalle: `uow.items.get_by_id(detalle.item_id)`.
-     2. `price = Decimal(str(item.price))` (snapshot del precio al vender).
-     3. `amount = price * detalle.quantity`.
-     4. `total_amount` = suma de los `amount`.
-     5. Crea `Document(number, created_date, description, total_amount, actor_id)` con sus `DocumentLine` y `uow.documents.create(...)`; `commit`.
-   - `get_all()` y `get_all_by_actor_id(actor_id)` → `list[DocumentDTO]`.
-   - `get_by_id(document_id, actor_id=None)`: si se da `actor_id` y el documento no es suya → `NotFoundError` (**404, no 403**, para no revelar que existe); `None` omite el chequeo (administrador). El servicio **no conoce roles**: la ruta decide qué `actor_id` pasar.
-   - Las documentos son **inmutables** a propósito: sin update ni delete.
-5. **Agregar a `app.py`:** instanciar `ItemService(uow_factory)`, `ActorService(uow_factory, hasher)`, `AuthenticationService(uow_factory, hasher, access_signer, refresh_signer, refresh_verifier)` e `DocumentService(uow_factory)`.
-6. **Prueba** (script temporal `check_services.py`, con las tablas creadas):
-   1. Crear un usuario con `ActorService.create` y comprobar que la contraseña guardada **no** es la original (revisar en `psql`).
-   2. `AuthenticationService.login` con las credenciales correctas devuelve `TokenDTO`; con contraseña mala y con usuario inexistente lanza `InvalidCredentialsError`.
-   3. Crear un ítem y un documento con dos detalles: `total_amount` debe ser la suma de los montos.
-   4. `refresh` con el token recibido devuelve un par nuevo; repetir con el **mismo** refresh debe lanzar `InvalidTokenError`.
+**Tres ideas que necesitas para entender el código (léelas una vez):**
 
-**Errores frecuentes**
+- **`uow_factory`:** una función sin parámetros que devuelve un `UnitOfWork` nuevo. El servicio la guarda en el constructor y **no** la ejecuta ahí: la ejecuta en cada método, para que cada caso de uso tenga su propia transacción.
+- **El patrón `with`:** el `with self._uow_factory() as uow:` abre la transacción (sección 8, Archivo 6). Si el bloque termina bien y llamaste a `uow.commit()`, los cambios quedan guardados. Si dentro del bloque se lanza cualquier excepción, `__exit__` hace `rollback` y la excepción sigue su camino hacia las rutas.
+- **Convertir a DTO dentro del `with`:** el servicio nunca devuelve un objeto ORM, solo DTOs. La conversión (`XDTO.model_validate(objeto)`) se hace **antes de salir del `with`**: al salir, la sesión se cierra y las relaciones no cargadas ya no se pueden leer (el error aparece al construir el DTO, ya sea como `DetachedInstanceError` o como `ValidationError` que lo envuelve).
 
-| Mensaje / síntoma | Causa probable |
+**Reglas de la carpeta `services/`:**
+
+- Solo contiene reglas de negocio. No importa `flask`, `werkzeug`, `jwt` ni `sqlalchemy`.
+- Puede importar de `dtos/`, `models/`, `repositories/unit_of_work.py`, `exceptions.py` y `services/protocols.py`. Nunca de `routes/` ni de `infrastructure/`.
+- Cada método que cambia datos llama a `uow.commit()`; los repositorios nunca lo hacen.
+- Los métodos reciben DTOs y valores simples (`int`), y devuelven DTOs, listas de DTOs o `None`.
+- Un archivo por servicio, nombrado `<entidad>_service.py`.
+
+---
+
+### Archivo 1: `services/item_service.py`
+
+Crea el archivo vacío dentro de `services/`. Escribe, de arriba hacia abajo:
+
+**1. Imports** (con una línea en blanco entre grupos):
+
+Biblioteca estándar:
+
+- `from collections.abc import Callable`: solo para tipar `uow_factory`.
+
+Módulos propios:
+
+- `from dtos.item_dto import ItemCreateDTO, ItemDTO, ItemUpdateDTO`: entradas y salida.
+- `from models.item_model import Item`: se construye en `create`.
+- `from repositories.unit_of_work import UnitOfWork`: solo para tipar.
+
+**2. La clase `ItemService`.** Sin clase padre. Quién la va a llamar: `routes/item_routes.py` (sección 11). Se escribe un método por paso (pasos 3 a 8), en este orden.
+
+**3. Constructor `__init__`.**
+
+| Parámetros | Devuelve |
 |---|---|
-| `DetachedInstanceError` | Se convirtió a DTO después de salir del `with` |
-| `ConflictError` al crear usuario | `username` repetido (comportamiento correcto) |
-| `InvalidTokenError` en `login` | Se usó `refresh_verifier` donde va `access_verifier`, o `issuer`/`audience` distintos |
-| Tras detectar reutilización el resto de tokens siguen válidos | Falta `commit()` antes de `raise` |
-| `TypeError: Object of type Decimal is not JSON serializable` | Faltó pasar por el DTO antes de `jsonify` |
-| `AttributeError: 'float' object has no attribute ...` / error de precisión | No se usó `Decimal(str(item.price))` |
+| `self`, `uow_factory: Callable[[], UnitOfWork]` | `None` |
+
+(`Callable[[], UnitOfWork]` es solo la anotación: "una función sin parámetros que devuelve un `UnitOfWork`".)
+
+Escríbelo así:
+
+1. Una sola línea: `self._uow_factory = uow_factory`.
+2. **No ejecutes** `uow_factory()` aquí: se ejecuta dentro de cada método.
+
+Sin `self` en la firma falla al crear el servicio con `TypeError: ... takes 1 positional argument but 2 were given`.
+
+**4. Método `get_all`.** Es el más simple: se escribe primero.
+
+| Parámetros | Devuelve | Lanza |
+|---|---|---|
+| `self` | `list[ItemDTO]` | nada (sin filas devuelve una lista vacía) |
+
+Llamadas nuevas:
+
+| Llamada | Argumentos | Devuelve |
+|---|---|---|
+| `self._uow_factory()` | ninguno | Un `UnitOfWork` nuevo (todavía sin sesión) |
+| `ItemDTO.model_validate(objeto)` | Un objeto ORM `Item` (funciona porque `ItemDTO` activa `from_attributes`, sección 5) | Un `ItemDTO` |
+
+Escríbelo en este orden:
+
+1. Abre `with self._uow_factory() as uow:`. Todo lo que sigue va **dentro** del `with` (con sangría).
+2. `items = uow.items.get_all()`.
+3. **Devuelve** una lista por comprensión que convierte cada elemento: `[ItemDTO.model_validate(item) for item in items]`. La conversión va dentro del `with`; el `return` también.
+4. No hay `commit`: solo lee.
+
+**5. Método `get_by_id`.** Reutiliza lo mismo que `get_all` para un solo objeto.
+
+| Parámetros | Devuelve | Lanza |
+|---|---|---|
+| `self`, `item_id: int` | `ItemDTO` | `NotFoundError` (la lanza el repositorio y **no se captura aquí**: sube hasta las rutas, que la convierten en 404) |
+
+Escríbelo en este orden:
+
+1. Abre el `with` igual que en el paso 4.
+2. `item = uow.items.get_by_id(item_id)`.
+3. **Devuelve** `ItemDTO.model_validate(item)`.
+
+**6. Método `create`.**
+
+| Parámetros | Devuelve | Lanza |
+|---|---|---|
+| `self`, `data: ItemCreateDTO` | `ItemDTO` | `ConflictError` (la lanza el repositorio si hay un valor duplicado en una columna `unique`) |
+
+Llamadas nuevas:
+
+| Llamada | Argumentos | Devuelve |
+|---|---|---|
+| `data.model_dump()` | ninguno | Un `dict` con **todos** los campos del DTO (`{"name": ..., "price": ...}`) |
+| `Item(**diccionario)` | El `dict` desempaquetado con `**` (cada clave pasa como argumento por nombre) | Un objeto `Item` nuevo, todavía sin `id` |
+| `uow.items.create(entidad)` | El objeto `Item` | El mismo objeto, ya con `id` (sección 8, Archivo 1, paso 7) |
+| `uow.commit()` | ninguno | `None`. Confirma la transacción |
+
+Aclaración sobre `**`: `Item(**{"name": "Mesa", "price": 5})` equivale exactamente a `Item(name="Mesa", price=5)`. Sin los dos asteriscos, `Item(diccionario)` falla con `TypeError: ... takes 1 positional argument but 2 were given`.
+
+Escríbelo en este orden:
+
+1. Abre el `with`.
+2. `datos = data.model_dump()`.
+3. `item = Item(**datos)`.
+4. `guardado = uow.items.create(item)` (aquí se ejecuta el `INSERT` y se asigna el `id`).
+5. `uow.commit()`. Sin esta línea el cambio se descarta al salir del `with` y no hay ningún error que avise.
+6. **Devuelve** `ItemDTO.model_validate(guardado)`, todavía dentro del `with`.
+
+**7. Método `update`.**
+
+| Parámetros | Devuelve | Lanza |
+|---|---|---|
+| `self`, `item_id: int`, `data: ItemUpdateDTO` | `ItemDTO` | `NotFoundError`, `ConflictError` |
+
+Llamada nueva:
+
+| Llamada | Argumentos | Devuelve |
+|---|---|---|
+| `data.model_dump(exclude_unset=True, exclude_none=True)` | Dos argumentos **por nombre** | Un `dict` solo con los campos que el cliente envió **y** que no son `None`. Con `ItemUpdateDTO` creado solo con `name="x"`, devuelve `{"name": "x"}`; `price` no aparece |
+
+Por qué los dos: `exclude_unset=True` deja fuera lo que el cliente no envió (actualización parcial); `exclude_none=True` deja fuera un `null` explícito, que de otro modo intentaría guardar `None` en una columna obligatoria. Si un campo falta en el `dict`, el repositorio no lo toca (sección 8, Archivo 1, paso 8).
+
+Escríbelo en este orden:
+
+1. Abre el `with`.
+2. `cambios = data.model_dump(exclude_unset=True, exclude_none=True)`.
+3. `item = uow.items.update(item_id, cambios)` (segundo argumento: el `dict`, **no** `**cambios`).
+4. `uow.commit()`.
+5. **Devuelve** `ItemDTO.model_validate(item)`.
+
+**8. Método `delete`.**
+
+| Parámetros | Devuelve | Lanza |
+|---|---|---|
+| `self`, `item_id: int` | `None` | `NotFoundError`, `ConflictError` (el ítem está referenciado por una línea de documento) |
+
+Escríbelo en este orden:
+
+1. Abre el `with`.
+2. `uow.items.delete(item_id)`.
+3. `uow.commit()`.
+4. No hay `return`.
+
+---
+
+### Archivo 2: `services/actor_service.py`
+
+Crea el archivo vacío. Escribe, de arriba hacia abajo:
+
+**1. Imports:**
+
+Biblioteca estándar:
+
+- `from collections.abc import Callable`
+
+Módulos propios:
+
+- `from dtos.actor_dto import ActorCreateDTO, ActorDTO, ActorUpdateDTO`
+- `from models.actor_model import Actor`
+- `from repositories.unit_of_work import UnitOfWork`
+- `from services.protocols import PasswordHasher`: solo para tipar. El servicio **no** importa `werkzeug`.
+
+**2. La clase `ActorService`.** Quién la llama: `routes/actor_routes.py` (sección 11). Cinco métodos con las mismas formas que `ItemService`; solo se explican las diferencias. **Nunca emite tokens** (eso es de `AuthenticationService`, Archivo 3).
+
+**3. Constructor `__init__`.**
+
+| Parámetros | Devuelve |
+|---|---|
+| `self`, `uow_factory: Callable[[], UnitOfWork]`, `hasher: PasswordHasher` | `None` |
+
+Escríbelo así:
+
+1. `self._uow_factory = uow_factory`.
+2. `self._hasher = hasher`.
+
+**4. Método `get_all`.** `list[ActorDTO]`. Mismos pasos que `ItemService.get_all` (paso 4 del Archivo 1), cambiando `uow.items` por `uow.actors` y `ItemDTO` por `ActorDTO`:
+
+1. Abre `with self._uow_factory() as uow:`.
+2. `actores = uow.actors.get_all()`.
+3. Devuelve `[ActorDTO.model_validate(actor) for actor in actores]`.
+
+**5. Método `get_by_id(self, actor_id: int) -> ActorDTO`.** Mismos pasos que `ItemService.get_by_id` (paso 5 del Archivo 1):
+
+1. Abre el `with`.
+2. `actor = uow.actors.get_by_id(actor_id)`.
+3. Devuelve `ActorDTO.model_validate(actor)`. `ActorDTO` no tiene `password`: el hash nunca sale.
+
+**6. Método `create(self, data: ActorCreateDTO) -> ActorDTO`.** Lanza `ConflictError` si el `username` ya existe.
+
+Llamada nueva: `self._hasher.hash(texto)` → `str` con el hash (protocolo de la sección 6; la implementación es `WerkzeugPasswordHasher`, sección 7).
+
+Escríbelo en este orden:
+
+1. Abre el `with`.
+2. `hash_guardado = self._hasher.hash(data.password)`.
+3. `actor = Actor(username=data.username, password=hash_guardado)`. **No pases `role`:** el modelo ya lo fija en `"user"` por su `default` (sección 4). El rol lo decide siempre el servidor, nunca el cliente.
+4. `guardado = uow.actors.create(actor)`.
+5. `uow.commit()`.
+6. Devuelve `ActorDTO.model_validate(guardado)`.
+
+**7. Método `update(self, actor_id: int, data: ActorUpdateDTO) -> ActorDTO`.** Lanza `NotFoundError` y `ConflictError`.
+
+Escríbelo en este orden:
+
+1. Abre el `with`.
+2. `cambios = data.model_dump(exclude_unset=True, exclude_none=True)` (misma explicación que en `ItemService.update`, paso 7 del Archivo 1).
+3. **Si `"password"` está en `cambios`** (`if "password" in cambios:`), reemplaza su valor por el hash: `cambios["password"] = self._hasher.hash(cambios["password"])`. Sin este paso, la contraseña se guardaría en texto plano y el `login` dejaría de funcionar para ese usuario.
+4. `actor = uow.actors.update(actor_id, cambios)`.
+5. `uow.commit()`.
+6. Devuelve `ActorDTO.model_validate(actor)`.
+
+**8. Método `delete(self, actor_id: int) -> None`.** Igual que `ItemService.delete` (paso 8 del Archivo 1) con `uow.actors.delete(actor_id)`. Lanza `ConflictError` si el actor tiene refresh tokens o documentos (las FK lo impiden).
+
+---
+
+### Archivo 3: `services/authentication_service.py`
+
+Crea el archivo vacío. Escribe, de arriba hacia abajo:
+
+**1. Imports:**
+
+Biblioteca estándar:
+
+- `from collections.abc import Callable`
+- `from datetime import datetime, timezone`: para convertir el `exp` del token en una fecha con zona horaria.
+
+Módulos propios:
+
+- `from dtos.actor_dto import ActorLoginDTO`
+- `from dtos.auth_dto import RefreshTokenDTO, TokenDTO`
+- `from exceptions import InvalidCredentialsError, InvalidTokenError, NotFoundError`: las tres se escriben en `exceptions.py` (sección 2, paso 3). `InvalidCredentialsError` la lanza `login`; `InvalidTokenError`, `logout` y `refresh`; `NotFoundError` la lanza el repositorio y aquí se captura.
+- `from models.refresh_token_model import RefreshToken`
+- `from repositories.unit_of_work import UnitOfWork`
+- `from services.protocols import PasswordHasher, TokenSigner, TokenVerifier`
+
+**2. La clase `AuthenticationService`.** Quién la llama: `routes/authentication_routes.py` (sección 11). Cinco piezas, en este orden de aprendizaje: constructor, `_issue_tokens` (la usan `login` y `refresh`), `login`, `logout` y `refresh` (la más compleja, reutiliza todo lo anterior).
+
+**3. Constructor `__init__`.**
+
+| Parámetro | Tipo | Qué es |
+|---|---|---|
+| `uow_factory` | `Callable[[], UnitOfWork]` | Fábrica de transacciones |
+| `hasher` | `PasswordHasher` | Verifica contraseñas |
+| `access_signer` | `TokenSigner` | Firma access tokens |
+| `refresh_signer` | `TokenSigner` | Firma refresh tokens |
+| `refresh_verifier` | `TokenVerifier` | Verifica refresh tokens (el `JwtVerifier` con `TokenType.REFRESH`) |
+
+Devuelve `None`. Guarda cada parámetro en un atributo con `_` delante (`self._uow_factory`, `self._hasher`, `self._access_signer`, `self._refresh_signer`, `self._refresh_verifier`), uno por línea. El orden de los parámetros debe ser exactamente este: es el orden en que lo llamará `app.py` (Archivo 5).
+
+**4. Método privado `_issue_tokens`.** El guion bajo inicial indica "uso interno de la clase".
+
+| Parámetros | Devuelve | Lanza |
+|---|---|---|
+| `self`, `uow: UnitOfWork`, `actor_id: int`, `role: str` | `TokenDTO` | `ConflictError` (solo si el `jti` se repitiera) |
+
+Por qué recibe `uow`: así el token se guarda en **la misma transacción** que el resto del caso de uso. Quien lo llama (`login` o `refresh`) es quien hace el `commit`.
+
+Llamadas nuevas:
+
+| Llamada | Argumentos | Devuelve |
+|---|---|---|
+| `self._access_signer.encode(payload)` | Un `dict` con los datos propios del token | El JWT como `str` |
+| `self._refresh_verifier.decode(token)` | El refresh token como `str` | Un `dict` con los claims, entre ellos `jti` (`str`) y `exp` (`int`, segundos desde 1970) |
+| `datetime.fromtimestamp(segundos, tz=timezone.utc)` | `segundos` posicional; `tz=` **por nombre** | Un `datetime` con zona UTC. Sin `tz=` quedaría sin zona horaria y la columna `expires_at` (`DateTime(timezone=True)`) lo rechazaría o lo interpretaría mal |
+
+Escríbelo en este orden:
+
+1. `access_token = self._access_signer.encode({"sub": str(actor_id), "role": role})`. **`sub` debe ser `str`:** PyJWT rechaza un número al verificar (por eso `str(actor_id)`).
+2. `refresh_token = self._refresh_signer.encode({"sub": str(actor_id)})`. El refresh token no lleva `role`: así un cambio de rol no queda congelado en un token de 7 días.
+3. `claims = self._refresh_verifier.decode(refresh_token)`. Se decodifica el token recién firmado solo para leer su `jti` y su `exp`, que `encode` agregó dentro.
+4. `expira = datetime.fromtimestamp(claims["exp"], tz=timezone.utc)`.
+5. `registro = RefreshToken(jti=claims["jti"], actor_id=actor_id, expires_at=expira)`. Solo se guarda el `jti`, nunca el token.
+6. `uow.refresh_tokens.create(registro)`.
+7. **Devuelve** `TokenDTO(access_token=access_token, refresh_token=refresh_token)`. `token_type` no se pasa: el DTO ya trae `"Bearer"` por defecto (sección 5).
+
+Este método no hace `commit`.
+
+**5. Método `login`.**
+
+| Parámetros | Devuelve | Lanza |
+|---|---|---|
+| `self`, `data: ActorLoginDTO` | `TokenDTO` | `InvalidCredentialsError` |
+
+Escríbelo en este orden:
+
+1. Abre `with self._uow_factory() as uow:`.
+2. Abre un `try:` y, dentro, `actor = uow.actors.get_by_username(data.username)`.
+3. `except NotFoundError:` y, dentro, `raise InvalidCredentialsError()`. El repositorio solo informa "no existe"; **este servicio** decide que eso significa "credenciales inválidas".
+4. Fuera del `try/except`: `if not self._hasher.verify(data.password, actor.password):` y, dentro, `raise InvalidCredentialsError()`. Orden de argumentos de `verify`: primero la contraseña en texto plano, luego el hash guardado (el protocolo de la sección 6; la inversión que viste en la sección 7 ocurre dentro de la implementación, no aquí).
+5. `tokens = self._issue_tokens(uow, actor.id, actor.role)`.
+6. `uow.commit()`: guarda el `jti` del refresh token.
+7. **Devuelve** `tokens`.
+
+Los pasos 3 y 4 lanzan **la misma** excepción con el mismo mensaje genérico: quien ataca no puede saber si falló el usuario o la contraseña.
+
+**6. Método `logout`.**
+
+| Parámetros | Devuelve | Lanza |
+|---|---|---|
+| `self`, `data: RefreshTokenDTO` | `None` | `InvalidTokenError` (token malformado, vencido o de otro tipo) |
+
+Primero entiende el esquema: el método tiene **dos partes**. La primera (paso 1) no usa la base de datos y va **fuera** del `with`. La segunda (pasos 2 a 7) va **dentro** del `with`, con una sangría más.
+
+```
+método logout
+│
+├─ Parte A (sin base de datos, sin sangría extra)
+│     1. claims = decodificar el token
+│
+└─ Parte B (dentro del with)
+      2. abrir el with
+      │    3. try:  buscar el token guardado
+      │    4. except NotFoundError:  return        ← sale del método sin hacer nada
+      │    5. marcar el token como revocado       ← solo se llega si el try funcionó
+      │    6. commit
+      │    7. (sin return)
+```
+
+Escríbelo en este orden, una acción por paso:
+
+1. **Parte A.** Escribe `claims = self._refresh_verifier.decode(data.refresh_token)`. Va **antes** del `with` y sin sangría extra: no necesita la base. Si el token es inválido, `decode` lanza `InvalidTokenError` y el método termina aquí (el `with` ni se abre).
+2. **Parte B.** Abre `with self._uow_factory() as uow:`. Los pasos 3 a 6 van **dentro** (con sangría).
+3. Dentro del `with`, escribe `try:` y, con una sangría más, **una sola** línea: `guardado = uow.refresh_tokens.get_by_jti(claims["jti"])`. (`claims["jti"]` es el id del token que leíste en el paso 1.)
+4. Debajo del `try`, al **mismo nivel que el `try`**, escribe `except NotFoundError:` y, con una sangría más, **una sola** línea: `return` (sin valor). Significa "no había nada que revocar": un `jti` desconocido no es un error y `logout` es **idempotente** (repetirlo no cambia nada). Este `return` sale del método; los pasos 5 y 6 no se ejecutan.
+5. Debajo del `except`, al **mismo nivel que el `try`** (no dentro de él): `uow.refresh_tokens.update(guardado.id, {"revoked": True})`. Aquí `guardado` ya existe porque, si no hubiera existido, el paso 4 habría salido del método. El segundo argumento es un `dict` entre llaves.
+6. En la línea siguiente, mismo nivel: `uow.commit()`. Sin esta línea la revocación se descarta al salir del `with` y no hay error que avise.
+7. No escribas `return` al final: el método devuelve `None`.
+
+Errores de orden típicos: poner el paso 1 dentro del `with` (funciona, pero abre una transacción inútil); poner el paso 5 **dentro** del `try` (si `update` lanzara `NotFoundError` se confundiría con el caso "no existe"); olvidar el `return` del paso 4 (entonces `guardado` no existe y falla con `UnboundLocalError`).
+
+**7. Método `refresh` (rotación).** Cada refresh token sirve **una sola vez**: al usarlo se revoca y se entrega un par nuevo.
+
+| Parámetros | Devuelve | Lanza |
+|---|---|---|
+| `self`, `data: RefreshTokenDTO` | `TokenDTO` | `InvalidTokenError` |
+
+**Antes de escribirlo, entiende un punto:** el paso 4 hace **dos cosas seguidas** y luego lanza un error. Es lo único raro del método.
+
+- **Qué es "reutilización":** el token ya estaba revocado, es decir, alguien lo usó antes. Si ahora llega otra vez, se asume que fue robado.
+- **Qué hay que hacer entonces:** (a) revocar **todos** los tokens de ese actor y (b) responder con error 401.
+- **El problema:** el error se lanza con `raise`, y en cuanto una excepción sale del `with`, `UnitOfWork.__exit__` hace `rollback` y **deshace todo lo pendiente**. Si revocas y lanzas el error directamente, la revocación se deshace y el robo no se castiga.
+- **La solución:** entre la revocación y el `raise` va un `uow.commit()`. El `commit` guarda la revocación **antes** de que el `raise` active el `rollback`; el `rollback` ya no tiene nada que deshacer.
+
+| Orden de las 3 líneas del paso 4 | Qué queda en la base |
+|---|---|
+| revocar → `raise` (sin `commit`) | **Nada**: el `rollback` deshizo la revocación |
+| revocar → `commit` → `raise` | **Todos los tokens revocados**: correcto |
+
+Esquema del método (cada línea numerada es un paso):
+
+```
+método refresh
+│
+├─ 1. claims = decodificar el token                      (fuera del with)
+│
+└─ with (paso 2)
+     ├─ 3. buscar el token guardado
+     │      └─ si no existe → raise InvalidTokenError
+     ├─ 4. ¿el token ya estaba revocado?
+     │      └─ sí → 4.1 revocar todos del actor
+     │              4.2 commit
+     │              4.3 raise InvalidTokenError          ← fin: no sigue
+     ├─ 5. buscar al actor
+     │      └─ si no existe → raise InvalidTokenError
+     ├─ 6. revocar este token
+     ├─ 7. emitir el par nuevo
+     ├─ 8. commit
+     └─ 9. devolver el par nuevo
+```
+
+Escríbelo en este orden, una acción por paso:
+
+1. **Parte A (fuera del `with`).** `claims = self._refresh_verifier.decode(data.refresh_token)`. Si el token es inválido, lanza `InvalidTokenError` y el método termina.
+2. Abre `with self._uow_factory() as uow:`. Los pasos 3 a 9 van **dentro**.
+3. **Buscar el token guardado:**
+   1. Escribe `try:` y, con una sangría más, `guardado = uow.refresh_tokens.get_by_jti(claims["jti"])`.
+   2. Al mismo nivel que el `try`: `except NotFoundError:`.
+   3. Dentro del `except`: `raise InvalidTokenError()`. Token firmado por nosotros pero que no está en la base: se rechaza.
+4. **Detectar la reutilización.**
+   Escribe `if guardado.revoked:`. Las tres líneas siguientes van **dentro del `if`** (una sangría más), una debajo de otra y en este orden:
+   1. `uow.refresh_tokens.revoke_all_for_actor(guardado.actor_id)`: revoca todos los tokens del actor.
+   2. `uow.commit()`. Guarda esa revocación. **Debe ir justo antes del 4.3**, por la razón explicada arriba.
+   3. `raise InvalidTokenError()`. Termina el método: los pasos 5 a 9 no se ejecutan en este caso.
+
+   Si el token **no** estaba revocado, el `if` no se cumple y el método continúa en el paso 5 (sin sangría extra).
+5. **Buscar al actor:**
+   1. Escribe `try:` y, con una sangría más, `actor = uow.actors.get_by_id(guardado.actor_id)`.
+   2. Al mismo nivel que el `try`: `except NotFoundError:`.
+   3. Dentro del `except`: `raise InvalidTokenError()`.
+6. **Revocar este token** (ya se usó): `uow.refresh_tokens.update(guardado.id, {"revoked": True})`. Va al mismo nivel que el `with` interno, no dentro de ningún `try` ni `if`.
+7. **Emitir el par nuevo:** `tokens = self._issue_tokens(uow, actor.id, actor.role)`. Usa el rol **actual** del actor, así un cambio de rol se aplica al renovar.
+8. `uow.commit()`: confirma a la vez la revocación del paso 6 y el token nuevo del paso 7.
+9. **Devuelve** `tokens`.
+
+---
+
+### Archivo 4: `services/document_service.py`
+
+Crea el archivo vacío. Escribe, de arriba hacia abajo:
+
+**1. Imports:**
+
+Biblioteca estándar:
+
+- `from collections.abc import Callable`
+
+Módulos propios:
+
+- `from dtos.document_dto import DocumentCreateDTO, DocumentDTO`
+- `from exceptions import NotFoundError`: se lanza en `get_by_id`.
+- `from models.document_line_model import DocumentLine`
+- `from models.document_model import Document`
+- `from repositories.unit_of_work import UnitOfWork`
+
+(`Decimal` no hace falta importarlo: los precios y montos ya son `Decimal` porque las columnas son `Numeric`.)
+
+**2. La clase `DocumentService`.** Quién la llama: `routes/document_routes.py` (sección 11). Los documentos son **inmutables a propósito**: no hay `update` ni `delete`. Piezas, en orden de aprendizaje: constructor, tres lecturas y, al final, `create`.
+
+**3. Constructor `__init__(self, uow_factory: Callable[[], UnitOfWork]) -> None`.** Una línea: `self._uow_factory = uow_factory`.
+
+**4. Método `get_all(self) -> list[DocumentDTO]`.** Mismos pasos que `ItemService.get_all`: abre el `with`, `documentos = uow.documents.get_all()`, devuelve `[DocumentDTO.model_validate(d) for d in documentos]`. Las líneas llegan cargadas porque `DocumentRepository.load_options` usa `selectinload` (sección 8, Archivo 5).
+
+**5. Método `get_all_by_actor_id(self, actor_id: int) -> list[DocumentDTO]`.** Igual que el anterior pero con `uow.documents.get_by_actor_id(actor_id)`. Una lista vacía es válido (no lanza error).
+
+**6. Método `get_by_id`.**
+
+| Parámetros | Devuelve | Lanza |
+|---|---|---|
+| `self`, `document_id: int`, `actor_id: int \| None = None` | `DocumentDTO` | `NotFoundError` |
+
+`actor_id: int | None = None` significa: es opcional; si no se pasa, vale `None`.
+
+Escríbelo en este orden:
+
+1. Abre el `with`.
+2. `documento = uow.documents.get_by_id(document_id)`.
+3. `if actor_id is not None and documento.actor_id != actor_id:` y, dentro, `raise NotFoundError()`. **404 y no 403**: así no se revela que el documento existe a quien no es su dueño.
+4. **Devuelve** `DocumentDTO.model_validate(documento)`.
+
+`actor_id=None` omite la comprobación (lo usa el administrador). El servicio **no conoce roles**: la ruta (sección 11) decide qué `actor_id` pasar.
+
+**7. Método `create`.** El más largo; reutiliza lo aprendido. **Una sola transacción:** si algo falla (por ejemplo un ítem inexistente), no se guarda nada.
+
+| Parámetros | Devuelve | Lanza |
+|---|---|---|
+| `self`, `actor_id: int`, `data: DocumentCreateDTO` | `DocumentDTO` | `NotFoundError` (un `item_id` no existe), `ConflictError` |
+
+El `actor_id` llega como argumento aparte porque **sale del token**, nunca del body (el DTO de entrada no lo tiene).
+
+Llamada nueva:
+
+| Llamada | Argumentos | Devuelve |
+|---|---|---|
+| `sum(generador)` | Una secuencia de `Decimal` | Su suma como `Decimal` (empieza en `0` entero, que se puede sumar con `Decimal`). Con la lista vacía devolvería `int` `0`, pero el DTO exige `min_length=1` |
+
+Escríbelo en este orden:
+
+1. Abre el `with`.
+2. `lineas = []` (una lista vacía).
+3. Un `for linea_dto in data.document_lines:`. Dentro del `for`, en este orden:
+   1. `item = uow.items.get_by_id(linea_dto.item_id)`: si no existe, lanza `NotFoundError` y todo se descarta.
+   2. `precio = item.price`: es la **copia** (*snapshot*) del precio de hoy; si el ítem cambia de precio mañana, esta línea no cambia.
+   3. `monto = precio * linea_dto.quantity`.
+   4. `linea = DocumentLine(item_id=linea_dto.item_id, quantity=linea_dto.quantity, price=precio, amount=monto)`. **No pases `document_id`:** SQLAlchemy lo asigna solo cuando la línea se agrega a `document_lines` del documento (paso 5).
+   5. `lineas.append(linea)`.
+4. Fuera del `for`: `total = sum(linea.amount for linea in lineas)`.
+5. `documento = Document(number=data.number, created_date=data.created_date, description=data.description, total_amount=total, actor_id=actor_id, document_lines=lineas)`.
+6. `guardado = uow.documents.create(documento)`: el `flush` inserta el documento y, en cascada, sus líneas.
+7. `uow.commit()`.
+8. **Devuelve** `DocumentDTO.model_validate(guardado)`, dentro del `with` (las líneas ya están en memoria porque las acabas de crear).
+
+---
+
+### Archivo 5: `app.py` (ya existe; se amplía)
+
+Solo se instancian los servicios; todavía nada los usa. Va a **nivel de módulo**, no dentro de `if __name__ == "__main__":`.
+
+**1. Agrega estos imports** (los que ya estén, no los repitas):
+
+- `from services.actor_service import ActorService`
+- `from services.authentication_service import AuthenticationService`
+- `from services.document_service import DocumentService`
+- `from services.item_service import ItemService`
+
+**2. Debajo de `uow_factory`** (sección 8) y antes de `app = Flask(__name__)`, crea estas variables, en este orden:
+
+| Variable | Se crea con |
+|---|---|
+| `item_service` | `ItemService(uow_factory)` |
+| `actor_service` | `ActorService(uow_factory, hasher)` |
+| `authentication_service` | `AuthenticationService(uow_factory, hasher, access_signer, refresh_signer, refresh_verifier)` (cinco argumentos, en ese orden) |
+| `document_service` | `DocumentService(uow_factory)` |
+
+---
+
+### Validaciones de esta sección
+
+#### General
+
+**Cómo se prueba cada paso (patrón común de `check_services.py`).** Se crea en el Archivo 1, y desde el Archivo 2 solo se le agregan líneas. Todo lo que sigue va al principio del script, de arriba hacia abajo:
+
+1. **Imports:** `import os`, `from decimal import Decimal`, `from functools import partial`, `from dotenv import load_dotenv`, `from infrastructure.db import create_db_engine, create_session_factory` y `from repositories.unit_of_work import UnitOfWork`.
+2. `load_dotenv()`.
+3. `engine = create_db_engine(os.getenv("DATABASE_URL"))`.
+4. `session_factory = create_session_factory(engine)`.
+5. `uow_factory = partial(UnitOfWork, session_factory)`.
+
+Cada paso de métodos indica qué línea agregar y qué debe imprimir. Ejecuta con `python check_services.py` desde la raíz con el `.venv` activo.
+
+#### Archivo 1: `services/item_service.py`
+
+_Paso: 3. Constructor `__init__`_
+
+**Verificación:** agrega a `check_services.py` el import `from services.item_service import ItemService` y la línea `item_service = ItemService(uow_factory)`. Ejecuta: no imprime nada y no da error.
+
+_Paso: 4. Método `get_all`_
+
+**Verificación:** agrega `print(item_service.get_all())`. Debe imprimir `[]`.
+
+_Paso: 5. Método `get_by_id`_
+
+**Verificación:** agrega, envuelta en `try/except`, `item_service.get_by_id(999999)` que imprima `NotFoundError` en el `except`. (Importa `NotFoundError` desde `exceptions`.) Debe imprimir `NotFoundError`.
+
+_Paso: 6. Método `create`_
+
+**Verificación:** agrega `from dtos.item_dto import ItemCreateDTO, ItemUpdateDTO` y:
+
+1. `creado = item_service.create(ItemCreateDTO(name="svc-item", price=Decimal("10.50")))`.
+2. `print(type(creado).__name__, creado.name, creado.id is not None)`.
+
+Debe imprimir `ItemDTO svc-item True`. Guarda `item_id = creado.id`.
+
+_Paso: 7. Método `update`_
+
+**Verificación:** `actualizado = item_service.update(item_id, ItemUpdateDTO(name="svc-renamed"))` e imprime `actualizado.name` y `actualizado.price`. Debe imprimir `svc-renamed 10.50` (el precio no cambió porque no se envió).
+
+_Paso: 8. Método `delete`_
+
+**Verificación:** `item_service.delete(item_id)`; después, `item_service.get_by_id(item_id)` dentro de `try/except NotFoundError` debe imprimir `NotFoundError`. (Más abajo necesitarás ítems para las pruebas del Archivo 4; los crearás de nuevo allí.)
+
+#### Archivo 2: `services/actor_service.py`
+
+_Paso: 3. Constructor `__init__`_
+
+**Verificación:** agrega a `check_services.py`: `from services.actor_service import ActorService`, `from infrastructure.password_hasher import WerkzeugPasswordHasher` y `actor_service = ActorService(uow_factory, WerkzeugPasswordHasher())`. No imprime nada ni da error. (En la aplicación real, el `hasher` lo crea `app.py`.)
+
+_Paso: 4. Método `get_all`_
+
+**Verificación:** `print(actor_service.get_all())` imprime `[]`.
+
+_Paso: 5. Método `get_by_id_
+
+**Verificación:** `actor_service.get_by_id(999999)` dentro de `try/except NotFoundError` imprime `NotFoundError`.
+
+_Paso: 6. Método `create_
+
+**Verificación:**
+
+1. `creado = actor_service.create(ActorCreateDTO(username="svc-actor", password="secreto123"))` (importa `ActorCreateDTO` y `ActorUpdateDTO` desde `dtos.actor_dto`).
+2. `print(creado.username, creado.role)` imprime `svc-actor user`.
+3. En `psql`: `SELECT password FROM actor WHERE username = 'svc-actor';` debe mostrar un texto que empieza por `scrypt:`, **no** `secreto123`.
+4. Repite el `create` con el mismo `username` dentro de `try/except ConflictError`: imprime `ConflictError`. Guarda `actor_id = creado.id`.
+
+_Paso: 7. Método `update_
+
+**Verificación:** `actor_service.update(actor_id, ActorUpdateDTO(password="nuevaclave123"))`. En `psql`, el `password` del actor debe ser **otro** texto que empieza por `scrypt:` (distinto del que viste en el paso 6).
+
+_Paso: 8. Método `delete_
+
+**Verificación:** se hace en la limpieza final del Archivo 4 (necesitas el actor para las pruebas siguientes). **No lo borres todavía.**
+
+#### Archivo 3: `services/authentication_service.py`
+
+_Paso: 3. Constructor `__init__`_
+
+**Verificación:** agrega a `check_services.py` el import de `AuthenticationService` y deja pendiente crear el objeto: necesita firmantes y verificadores que se construyen en `app.py`. Para las pruebas, **importa desde `app`** lo ya creado en la sección 7: `from app import access_signer, refresh_signer, refresh_verifier, hasher`, y crea `auth_service = AuthenticationService(uow_factory, hasher, access_signer, refresh_signer, refresh_verifier)`. No imprime nada ni da error. (Si `from app import ...` falla con `ImportError`, revisa que esas variables estén a nivel de módulo en `app.py`, sección 7.)
+
+_Paso: 4. Método privado `_issue_tokens`_
+
+**Verificación:** todavía no se prueba solo: lo ejercita `login` en el paso siguiente.
+
+_Paso: 5. Método `login`_
+
+**Verificación:** agrega `from dtos.actor_dto import ActorLoginDTO` y:
+
+1. `tokens = auth_service.login(ActorLoginDTO(username="svc-actor", password="nuevaclave123"))` (la contraseña que dejó el `update` del Archivo 2).
+2. `print(type(tokens).__name__, tokens.token_type, len(tokens.access_token) > 20)` imprime `TokenDTO Bearer True`.
+3. Contraseña incorrecta (`"mala"`) y usuario inexistente (`"nadie"`), cada uno dentro de `try/except InvalidCredentialsError` (importa la excepción desde `exceptions`): ambos imprimen `InvalidCredentialsError`.
+4. En `psql`: `SELECT jti, revoked FROM refresh_token;` debe mostrar una fila con `revoked = f`.
+
+_Paso: 6. Método `logout`_
+
+**Verificación:**
+
+1. Con el `tokens` de la verificación anterior: `auth_service.logout(RefreshTokenDTO(refresh_token=tokens.refresh_token))` (importa `RefreshTokenDTO` desde `dtos.auth_dto`). No imprime nada.
+2. En `psql`: `SELECT jti, revoked FROM refresh_token;` debe mostrar `revoked = t`.
+3. Repite el `logout`: tampoco imprime nada ni da error.
+4. `auth_service.logout(RefreshTokenDTO(refresh_token="abc"))` dentro de `try/except InvalidTokenError` imprime `InvalidTokenError`.
+
+_Paso: 7. Método `refresh`_
+
+**Verificación:**
+
+1. `t1 = auth_service.login(ActorLoginDTO(username="svc-actor", password="nuevaclave123"))`.
+2. `t2 = auth_service.refresh(RefreshTokenDTO(refresh_token=t1.refresh_token))` e imprime `t2.refresh_token != t1.refresh_token`: debe imprimir `True`.
+3. Repite `auth_service.refresh(RefreshTokenDTO(refresh_token=t1.refresh_token))` dentro de `try/except InvalidTokenError`: imprime `InvalidTokenError` (reutilización).
+4. Ahora el **token nuevo** también debe estar revocado: `auth_service.refresh(RefreshTokenDTO(refresh_token=t2.refresh_token))` dentro de `try/except InvalidTokenError` imprime `InvalidTokenError`.
+5. En `psql`: `SELECT count(*) FROM refresh_token WHERE revoked = false;` debe devolver `0`.
+
+#### Archivo 4: `services/document_service.py`
+
+_Paso: 7. Método `create`_
+
+**Verificación** (agrega los imports `from services.document_service import DocumentService`, `from dtos.document_dto import DocumentCreateDTO`, `from dtos.document_line_dto import DocumentLineCreateDTO` y `from datetime import datetime, timezone`):
+
+1. Crea dos ítems con `item_service.create`: `ItemCreateDTO(name="svc-a", price=Decimal("10.50"))` y `ItemCreateDTO(name="svc-b", price=Decimal("5.00"))`. Guarda `a_id` y `b_id`.
+2. `document_service = DocumentService(uow_factory)`.
+3. `doc = document_service.create(actor_id, DocumentCreateDTO(number="D-001", created_date=datetime.now(timezone.utc), description="prueba", document_lines=[DocumentLineCreateDTO(item_id=a_id, quantity=2), DocumentLineCreateDTO(item_id=b_id, quantity=1)]))`.
+4. Imprime `doc.total_amount == Decimal("26.00")`, `len(doc.document_lines)` y `doc.actor_id == actor_id`: imprime `True`, `2`, `True`.
+5. Imprime `[l.price for l in doc.document_lines] == [Decimal("10.50"), Decimal("5.00")]`: `True`.
+6. Un `create` con `item_id=999999` dentro de `try/except NotFoundError` imprime `NotFoundError`. Después, `len(document_service.get_all())` sigue valiendo `1` (no se guardó nada a medias).
+7. `document_service.get_by_id(doc.id, actor_id=actor_id).id == doc.id` → `True`.
+8. `document_service.get_by_id(doc.id, actor_id=actor_id + 1000)` dentro de `try/except NotFoundError` → imprime `NotFoundError`.
+9. `document_service.get_by_id(doc.id).id == doc.id` (sin `actor_id`, como administrador) → `True`.
+10. `len(document_service.get_all_by_actor_id(actor_id))` → `1`; con `actor_id + 1000` → `0`.
+
+_Paso: 7. Método `create`_
+
+**Limpieza al terminar la sección** (por `psql`, en este orden por las FK; en `uow.documents` no hay `delete` a propósito): `DELETE FROM document_line;`, `DELETE FROM document;`, `DELETE FROM refresh_token;`, `DELETE FROM item;`, `DELETE FROM actor;`. Luego borra `check_services.py` o agrégalo al `.gitignore`.
+
+#### Archivo 5: `app.py` (ya existe; se amplía)
+
+_Paso: 2. Debajo de `uow_factory`**_
+
+**Verificación:** `python app.py` arranca sin errores y `/health` responde `{"status":"ok"}`.
+
+### Errores frecuentes de toda la sección
+
+| Mensaje / síntoma | Archivo | Causa probable |
+|---|---|---|
+| `ModuleNotFoundError: No module named 'services'` | Cualquiera | Se ejecutó desde otra carpeta, o falta `services/__init__.py` |
+| `TypeError: ... takes 1 positional argument but 2 were given` | Cualquiera | Falta `self` en la definición de un método |
+| `AttributeError: 'NoneType' object has no attribute 'items'` | Cualquiera | Se usó `uow` fuera del `with`, o `UnitOfWork.__enter__` no devuelve `self` (sección 8) |
+| El dato no queda guardado y no hay error | Cualquiera | Falta `uow.commit()` dentro del `with` |
+| `ValidationError` o `DetachedInstanceError` al construir el DTO | Cualquiera | Se llamó a `model_validate` **después** de salir del `with`, o falta `selectinload` en el repositorio |
+| `TypeError: ... argument after ** must be a mapping, not ItemCreateDTO` | `item_service.py` | Faltó `model_dump()` antes del `**` |
+| `ConflictError` al crear un actor | `actor_service.py` | `username` repetido (comportamiento correcto) |
+| La contraseña aparece en texto plano en `psql` | `actor_service.py` | Se guardó `data.password` sin pasar por `self._hasher.hash(...)` (en `create` o en `update`) |
+| El `login` de un actor deja de funcionar tras el `update` | `actor_service.py` | El `update` guardó la contraseña sin hashear |
+| `InvalidTokenError` en `_issue_tokens` (al decodificar el refresh token recién firmado) o al usar un access token recién emitido | `authentication_service.py` | `sub` se firmó como número: falta `str(actor_id)` (`encode` no se queja; `decode` sí) |
+| `expires_at` guardado con una hora corrida | `authentication_service.py` | `fromtimestamp` sin `tz=timezone.utc` |
+| Tras detectar reutilización los demás tokens siguen válidos | `authentication_service.py` | Falta `uow.commit()` antes del `raise` (el `rollback` de `__exit__` descartó la revocación) |
+| `InvalidTokenError` en el `login` | `authentication_service.py` | Se pasó `access_verifier` donde va `refresh_verifier`, o `issuer`/`audience` distintos entre firmante y verificador |
+| `ImportError: cannot import name 'InvalidCredentialsError' from 'exceptions'` | `authentication_service.py` | La clase no existe en `exceptions.py` o se escribió con otro nombre (sección 2, paso 3) |
+| `ImportError: cannot import name 'access_signer' from 'app'` | `check_services.py` | Esas variables no están a nivel de módulo en `app.py` (sección 7) |
+| `get_by_id` de otro actor devuelve datos | `document_service.py` | Falta la comparación con `actor_id` o la ruta pasó `actor_id=None` a un usuario normal |
 
 ---
 
 ## 10. Guard de autenticación/autorización (`routes/decorators.py`)
 
-**Objetivo:** proteger rutas. Un *decorador* es una función que envuelve a otra para ejecutar algo antes (aquí: validar el token).
+**Objetivo:** proteger rutas. Un *decorador* es una función que **envuelve** a otra para ejecutar algo antes (aquí: validar el token) y decidir si la función original se ejecuta o no.
 
-**Antes de empezar:** secciones 2, 6 y 7 terminadas.
+**Antes de empezar:**
+
+- Secciones 2, 6 y 7 terminadas: existen `roles.py`, `exceptions.py` (con `InvalidTokenError` y `AuthorizationError`), `services/protocols.py` y el `JwtVerifier`.
+- Existe `routes/__init__.py` (aunque esté vacío).
+
+**Qué vas a crear:** el archivo `routes/decorators.py`, con una clase `AuthenticationGuard`. La usará `app.py` (sección 12) para crear **un** guard y pasárselo a cada `register_*_routes` (sección 11), que lo usan como decorador.
+
+**Tres ideas que necesitas para entender el código (léelas una vez):**
+
+- **Qué es un decorador:** escribir `@guard.require_authentication` encima de una función es lo mismo que escribir, justo debajo, `funcion = guard.require_authentication(funcion)`: reemplaza la función por otra que hace una comprobación y, si todo va bien, llama a la original.
+- **`wrapper(*args, **kwargs)`:** la función que reemplaza a la original. `*args` y `**kwargs` recogen cualquier argumento que Flask le pase (por ejemplo `item_id` de una URL `/items/<int:item_id>`) para reenviarlo tal cual a la función original.
+- **`g` de Flask:** un objeto que existe **solo durante una petición**. El guard guarda ahí el contenido del token (`g.current_user`) para que la ruta lo lea y no tenga que decodificarlo otra vez.
 
 **Referencias exactas**
 
 | Símbolo | Se importa desde | Uso |
 |---|---|---|
-| `request` | `flask` | `request.headers.get("Authorization")` |
-| `g` | `flask` | Objeto que vive solo durante un request; se guarda `g.current_user` |
-| `wraps` | `functools` | `@wraps(vista)` dentro de cada decorador |
-| `Callable` | `collections.abc` | Tipar decoradores |
-| `TokenVerifier` | `services.protocols` | Tipo del verificador inyectado |
-| `Role` | `roles` | Parámetros de `require_role(*roles)` |
+| `wraps` | `functools` | `@wraps(view)` dentro de cada decorador |
+| `g` | `flask` | Objeto que vive durante un request; se guarda `g.current_user` |
+| `request` | `flask` | `request.headers.get("Authorization", "")` |
 | `InvalidTokenError`, `AuthorizationError` | `exceptions` | Se lanzan; el manejador de errores (sección 11) los convierte en 401 / 403 |
+| `TokenVerifier` | `services.protocols` | Solo para tipar el verificador inyectado |
+| `Role` | `roles` | Solo para tipar los parámetros de `require_role` |
 
-**Paso a paso:** crear `routes/decorators.py` con una clase `AuthenticationGuard`:
+**Reglas de la carpeta `routes/`** (aplican también a la sección 11): solo traduce HTTP ↔ servicios; no contiene lógica de negocio; puede importar de `services/`, `dtos/`, `exceptions.py` y `roles.py`; nunca de `repositories/`, `models/` ni `infrastructure/`.
 
-1. **Constructor:** recibe `verifier` (solo el de **access tokens**).
-2. **`require_authentication(self, view)`** (decorador):
-   1. Define una función interna `wrapper(*args, **kwargs)` decorada con `@wraps(view)`.
-   2. Lee `request.headers.get("Authorization")`. Si es `None` → `InvalidTokenError`.
-   3. Separa con `split()`; debe haber exactamente dos partes y la primera debe ser `Bearer`; si no → `InvalidTokenError`.
-   4. `payload = self._verifier.decode(token)`; guarda `g.current_user = payload`.
-   5. `return view(*args, **kwargs)`.
-   6. `require_authentication` devuelve `wrapper`.
-3. **`require_role(self, *roles)`** (fábrica de decorador: una función que **devuelve** un decorador):
-   1. Devuelve una función `decorator(view)` que a su vez devuelve un `wrapper` con `@wraps(view)`.
-   2. El `wrapper` autentica (igual que el paso anterior) y luego compara `g.current_user["role"]` con los roles permitidos; si no está → `AuthorizationError`.
-   3. No apilar `require_role` y `require_authentication` en la misma ruta (`require_role` ya autentica).
-4. **Reglas:** `@wraps` es obligatorio (sin él Flask ve todas las vistas con el nombre `wrapper` y lanza `AssertionError: View function mapping is overwriting an existing endpoint function`). `@app.route` siempre es el decorador **más externo**.
-5. `g.current_user` es el payload del token, no un `Actor` de la base: no se consulta la base en cada request. Consecuencia: un cambio de rol surte efecto cuando expira el access token.
-6. **Cómo se usa** (se prueba en la sección 11): `@app.route(...)` arriba, luego `@guard.require_authentication` o `@guard.require_role(Role.ADMIN)`, y luego la función.
+---
+
+### Archivo: `routes/decorators.py`
+
+Crea el archivo vacío. Escribe, de arriba hacia abajo:
+
+**1. Imports:**
+
+Biblioteca estándar:
+
+- `from functools import wraps`
+
+Librerías externas:
+
+- `from flask import g, request`
+
+Módulos propios:
+
+- `from exceptions import AuthorizationError, InvalidTokenError`
+- `from roles import Role`
+- `from services.protocols import TokenVerifier`
+
+**2. La clase `AuthenticationGuard`.** Sin clase padre. Cuatro piezas, en orden de aprendizaje: constructor, `_authenticate` (la comprobación común), `require_authentication` (la usa) y `require_role` (la usa y agrega el rol).
+
+**3. Constructor `__init__`.**
+
+| Parámetros | Devuelve |
+|---|---|
+| `self`, `verifier: TokenVerifier` | `None` |
+
+Una sola línea: `self._verifier = verifier`. Recibe **solo** el verificador de **access tokens**; si recibiera el de refresh, un refresh token serviría como access token.
+
+**4. Método privado `_authenticate`.** Comprueba el header, decodifica el token y guarda el contenido en `g`.
+
+| Parámetros | Devuelve | Lanza |
+|---|---|---|
+| `self` | `dict` (el contenido del token) | `InvalidTokenError` |
+
+Llamadas nuevas:
+
+| Llamada | Argumentos | Devuelve |
+|---|---|---|
+| `request.headers.get("Authorization", "")` | Nombre del header (posicional) y valor por defecto (posicional) | El texto del header, o `""` si no vino |
+| `texto.split()` | ninguno | Lista de las palabras separadas por espacios. `"".split()` da `[]`; `"Bearer".split()` da `["Bearer"]`; `"Bearer abc"` da `["Bearer", "abc"]` |
+| `self._verifier.decode(token)` | El token como `str` | `dict` con los claims; lanza `InvalidTokenError` si algo falla (sección 7) |
+
+Escríbelo en este orden:
+
+1. `cabecera = request.headers.get("Authorization", "")`.
+2. `partes = cabecera.split()`.
+3. `if len(partes) != 2 or partes[0] != "Bearer":` y, dentro, `raise InvalidTokenError()`. Cubre de una vez: header ausente (`[]`), sin token (`["Bearer"]`), esquema distinto (`Basic ...`) y token con espacios de más.
+4. `payload = self._verifier.decode(partes[1])`.
+5. `g.current_user = payload`. Es el contenido del token (`sub`, `role`, ...), **no** un `Actor` de la base: no se consulta la base en cada petición. Consecuencia: un cambio de rol surte efecto cuando expira el access token.
+6. **Devuelve** `payload`.
+
+**5. Método `require_authentication` (decorador).**
+
+| Parámetros | Devuelve |
+|---|---|
+| `self`, `view` (la función de la ruta que se quiere proteger) | Una función nueva (`wrapper`) que reemplaza a `view` |
+
+**Sin anotación de retorno.** Escribe la firma solo con los parámetros: `def require_authentication(self, view):`. **No escribas `-> wrapper`**: en ese momento `wrapper` todavía no existe (se define dentro del método) y falla con `NameError: name 'wrapper' is not defined`. La columna "Devuelve" dice qué objeto sale, no un tipo para anotar.
+
+**Qué hace este método, en lenguaje llano.** Recibe la función de una ruta (`view`) y devuelve **otra función** (`wrapper`) que:
+1. primero comprueba el token (`self._authenticate()`), y
+2. si el token es válido, ejecuta la función original.
+
+Flask guarda en la ruta esa función nueva, no la original. Por eso, cada petición pasa primero por la comprobación.
+
+**Los dos momentos (no los mezcles):**
+
+| Momento | Qué se ejecuta | Cuántas veces |
+|---|---|---|
+| Al **arrancar** la app (cuando Python lee `@guard.require_authentication`) | El cuerpo de `require_authentication`: **define** `wrapper` y lo **devuelve**. No comprueba ningún token | Una vez por ruta |
+| En **cada petición** a esa ruta | El cuerpo de `wrapper`: comprueba el token y llama a `view` | Cada petición |
+
+**Estructura (qué va dentro de qué).** Cada nivel del esquema es **una sangría más** que el anterior:
+
+```
+def require_authentication(self, view):          ← nivel 0 (dentro de la clase)
+│
+├─ @wraps(view)                                  ← nivel 1, encima de def wrapper
+├─ def wrapper(*args, **kwargs):                 ← nivel 1
+│    ├─ self._authenticate()                     ← nivel 2 (se ejecuta en cada petición)
+│    └─ return view(*args, **kwargs)             ← nivel 2
+│
+└─ return wrapper                                ← nivel 1, SIN paréntesis
+```
+
+Escríbelo en este orden, una acción por paso:
+
+1. Escribe la firma del método: `def require_authentication(self, view):` (con `self` primero y sin `->`).
+2. Dentro del método (una sangría), escribe la línea `@wraps(view)`. Es un decorador de `functools` (ya lo importaste). Va **encima** del `def wrapper` del paso 3, sin líneas en blanco entre ellos. Para qué sirve: hace que `wrapper` conserve el nombre de la función original. Sin él, todas las rutas protegidas se llamarían `wrapper` y Flask lanza `AssertionError: View function mapping is overwriting an existing endpoint function: wrapper` al registrar la segunda.
+3. Debajo, al mismo nivel, escribe `def wrapper(*args, **kwargs):`. `*args` y `**kwargs` recogen cualquier argumento que Flask le pase (por ejemplo `item_id` de la URL) para reenviarlo tal cual a la función original.
+4. Dentro de `wrapper` (una sangría más), escribe `self._authenticate()`. Si el token no es válido, esta línea lanza `InvalidTokenError` y la línea siguiente **no se ejecuta**: la ruta original nunca corre.
+5. Debajo, mismo nivel, escribe `return view(*args, **kwargs)`. Llama a la función original con los mismos argumentos y devuelve su respuesta.
+6. Al **final del método**, un nivel menos de sangría (al mismo nivel que `@wraps` y `def wrapper`, **no** dentro de `wrapper`), escribe `return wrapper`. **Sin paréntesis:** se devuelve la función misma. Con paréntesis, `wrapper()` la ejecutaría ahora y devolvería su resultado.
+
+**6. Método `require_role` (fábrica de decorador).** Se usa **con argumentos** (`@guard.require_role(Role.ADMIN)`), y eso agrega un nivel: primero se llama a `require_role(Role.ADMIN)`, que devuelve un decorador (`decorator`); después Python aplica ese `decorator` a la función de la ruta, igual que en el paso 5.
+
+| Parámetros | Devuelve |
+|---|---|
+| `self`, `*roles: Role` (uno o más roles permitidos; el `*` los recoge en una tupla) | Una función (`decorator`) que, al recibir la ruta, devuelve su `wrapper` |
+
+**Igual que en el paso 5: sin anotación de retorno** (nada de `-> decorator`).
+
+**Estructura (tres niveles):**
+
+```
+def require_role(self, *roles):                       ← nivel 0 (dentro de la clase)
+│
+├─ def decorator(view):                               ← nivel 1
+│    │
+│    ├─ @wraps(view)                                  ← nivel 2
+│    ├─ def wrapper(*args, **kwargs):                 ← nivel 2
+│    │    ├─ payload = self._authenticate()           ← nivel 3 (en cada petición)
+│    │    ├─ if payload.get("role") not in roles:     ← nivel 3
+│    │    │     └─ raise AuthorizationError()         ← nivel 4
+│    │    └─ return view(*args, **kwargs)             ← nivel 3
+│    │
+│    └─ return wrapper                                ← nivel 2, sin paréntesis
+│
+└─ return decorator                                   ← nivel 1, sin paréntesis
+```
+
+Escríbelo en este orden, una acción por paso:
+
+1. Escribe la firma: `def require_role(self, *roles):`. El `*` delante de `roles` hace que acepte uno o varios roles; dentro del método, `roles` es una tupla (ej. `(Role.ADMIN,)`). Puedes anotar `*roles: Role`.
+2. Dentro (una sangría), escribe `def decorator(view):`.
+3. Dentro de `decorator` (otra sangría), escribe `@wraps(view)` y, justo debajo, `def wrapper(*args, **kwargs):`.
+4. Dentro de `wrapper` (otra sangría), escribe `payload = self._authenticate()`. Guarda el contenido del token (el método lo devuelve) y, si es inválido, lanza `InvalidTokenError`.
+5. Debajo, escribe `if payload.get("role") not in roles:` y, una sangría más adentro, `raise AuthorizationError()`. `.get("role")` devuelve `None` si el token no trae rol, y eso también da 403. La comparación funciona porque `Role` es `StrEnum`: `"admin" in (Role.ADMIN,)` es `True`.
+6. Debajo del `if` (mismo nivel que el `if`), escribe `return view(*args, **kwargs)`. Solo se llega aquí si el rol es permitido.
+7. Un nivel menos (al mismo nivel que `@wraps`), escribe `return wrapper`, sin paréntesis.
+8. Otro nivel menos (al mismo nivel que `def decorator`), escribe `return decorator`, sin paréntesis.
+
+`require_role` ya autentica: **no** apiles `require_role` y `require_authentication` sobre la misma ruta.
+
+**Cómo se usa** (se escribe en la sección 11): `@app.route(...)` arriba, luego `@guard.require_authentication` o `@guard.require_role(Role.ADMIN)`, y debajo la función. `@app.route` siempre es el decorador **más externo**: si queda dentro, Flask registra la función sin protección.
+
+### Validaciones de esta sección
+
+#### Archivo: `routes/decorators.py`
+
+_Paso: 6. Método `require_role`_
+
+**Pruébalo ahora.** Crea `check_guard.py` en la **raíz**. De arriba hacia abajo:
+
+1. **Imports:** `from datetime import timedelta`, `from pathlib import Path`, `from flask import Flask, g`, `from infrastructure.jwt_provider import JwtSigner, JwtVerifier`, `from roles import Role`, `from routes.decorators import AuthenticationGuard`, `from token_type import TokenType`.
+2. **Preparación:**
+   1. `private_key = Path("infrastructure/keys/private.pem").read_text()` y `public_key = Path("infrastructure/keys/public.pem").read_text()`.
+   2. `access_signer = JwtSigner(private_key, "i", "a", TokenType.ACCESS, timedelta(minutes=5))` y `refresh_signer = JwtSigner(private_key, "i", "a", TokenType.REFRESH, timedelta(minutes=5))`.
+   3. `guard = AuthenticationGuard(JwtVerifier(public_key, "i", "a", TokenType.ACCESS))`.
+   4. `app = Flask(__name__)`.
+   5. Dos vistas sin ruta: `vista_auth` decorada con `@guard.require_authentication` que devuelve `"ok1"`, y `vista_admin` decorada con `@guard.require_role(Role.ADMIN)` que devuelve `"ok2"`.
+   6. Tokens: `t_user = access_signer.encode({"sub": "1", "role": "user"})`, `t_admin = access_signer.encode({"sub": "2", "role": "admin"})`, `t_sin_rol = access_signer.encode({"sub": "1"})` y `t_refresh = refresh_signer.encode({"sub": "1"})`.
+   7. Función auxiliar `llamar(vista, cabecera)`: dentro de `with app.test_request_context(headers=...)` (un diccionario con `Authorization` si `cabecera` no es `None`; vacío si lo es), hace `try: return vista()` y `except Exception as e: return type(e).__name__`.
+3. **Pruebas:**
+
+| # | Qué imprimes | Resultado esperado |
+|---|---|---|
+| 1 | `vista_auth.__name__, vista_admin.__name__` | `vista_auth vista_admin` (`@wraps` conservó los nombres) |
+| 2 | `llamar(vista_auth, None)` | `InvalidTokenError` |
+| 3 | `llamar(vista_auth, "Basic x")` | `InvalidTokenError` |
+| 4 | `llamar(vista_auth, "Bearer")` | `InvalidTokenError` |
+| 5 | `llamar(vista_auth, "Bearer abc")` | `InvalidTokenError` |
+| 6 | `llamar(vista_auth, "Bearer " + t_refresh)` | `InvalidTokenError` (un refresh token no sirve como access token) |
+| 7 | `llamar(vista_auth, "Bearer " + t_user)` | `ok1` |
+| 8 | `llamar(vista_admin, "Bearer " + t_user)` | `AuthorizationError` |
+| 9 | `llamar(vista_admin, "Bearer " + t_sin_rol)` | `AuthorizationError` |
+| 10 | `llamar(vista_admin, None)` | `InvalidTokenError` |
+| 11 | `llamar(vista_admin, "Bearer " + t_admin)` | `ok2` |
+| 12 | Dentro de `with app.test_request_context(headers={"Authorization": "Bearer " + t_admin}):`, llama a `vista_auth()` e imprime `g.current_user["role"], g.current_user["sub"]` | `admin 2` |
+
+Ejecuta `python check_guard.py` desde la raíz. Cuando las doce sean correctas, borra el script.
 
 **Errores frecuentes**
 
 | Mensaje / síntoma | Causa probable |
 |---|---|
-| `AssertionError: View function mapping is overwriting an existing endpoint function` | Falta `@wraps(view)` |
-| La ruta responde sin pedir token | `@app.route` quedó **dentro** del guard (orden invertido) |
-| `KeyError: 'role'` | El access token no lleva `role` (revisar el payload en `login`) |
+| `AssertionError: View function mapping is overwriting an existing endpoint function: wrapper` | Falta `@wraps(view)` en un `wrapper` |
+| La ruta responde sin pedir token | `@app.route` quedó **debajo** del guard (orden invertido) |
+| `TypeError: decorator() missing 1 required positional argument: 'view'` al llamar la ruta | Se escribió `@guard.require_role` sin paréntesis y sin roles |
+| `TypeError: The view function for '...' did not return a valid response` | Falta `return view(*args, **kwargs)` en el `wrapper` |
+| `RuntimeError: Working outside of application context` | Se leyó `g.current_user` fuera de un request (o de `test_request_context`) |
+| 403 para un administrador | El access token trae otro `role` (cambio de rol reciente: vuelve a hacer `login`) o `login` no puso `role` en el payload |
 | Un refresh token entra como access token | Se pasó `refresh_verifier` al guard |
 
 ---
@@ -1891,164 +2851,608 @@ Cuando termines la sección, borra `check_repositories.py` o agrégalo al `.giti
 
 **Objetivo:** traducir HTTP a llamadas al servicio. **Cada handler hace solo cuatro cosas:** leer el JSON, validarlo con el DTO de entrada, llamar al servicio y devolver la respuesta. Cero lógica de negocio.
 
-**Antes de empezar:** secciones 5 a 10 terminadas, y `app.py` con todos los servicios y el guard instanciados.
+**Qué vas a crear en esta sección** (en este orden; cada archivo se escribe completo y se prueba antes de pasar al siguiente):
 
-**Referencias exactas**
-
-| Símbolo | Se importa desde | Uso |
+| Orden | Archivo | Qué contiene |
 |---|---|---|
-| `Flask` | `flask` | Tipar el parámetro `app` |
-| `request` | `flask` | `request.get_json()` (devuelve un `dict`) |
-| `jsonify` | `flask` | Construye la respuesta JSON |
-| `g` | `flask` | `g.current_user["role"]`, `g.current_user["sub"]` |
-| `app.route(path, methods=[...])` | método de `Flask` | Registra la ruta (decorador) |
-| `app.register_error_handler(Excepcion, funcion)` | método de `Flask` | Registra manejadores de error |
-| `ValidationError` | `pydantic` | Error de validación de DTOs |
-| `HTTPException` | `werkzeug.exceptions` | Para no "comerse" los 404/405 propios de Flask |
-| `AppError` | `exceptions` | Base de las excepciones de dominio |
-| `logging` | estándar | `logging.getLogger(__name__).exception(...)` |
-| `Role` | `roles` | Roles permitidos por ruta |
+| 1 | `routes/error_handlers.py` | Función `register_error_handlers` |
+| 2 | `routes/actor_routes.py` | Función `register_actor_routes` |
+| 3 | `routes/authentication_routes.py` | Función `register_authentication_routes` |
+| 4 | `routes/item_routes.py` | Función `register_item_routes` |
+| 5 | `routes/document_routes.py` | Función `register_document_routes` |
+| 6 | `app.py` (ya existe, se amplía en cada archivo) | `guard`, la app y los `register_*` |
+
+**Antes de empezar:**
+
+- Secciones 5 a 10 terminadas y `app.py` con los cuatro servicios (sección 9, Archivo 5).
+- Un cliente HTTP: Postman o Insomnia (más cómodo con JSON). Las pruebas dan el método, la URL, el body y la respuesta exacta.
+
+**Cuatro ideas que necesitas para entender el código (léelas una vez):**
+
+- **Una función `register_*_routes`, no clases ni blueprints:** cada archivo define una función que recibe `app`, el servicio y el guard, y dentro registra las rutas con `@app.route(...)`. `app.py` la llama una vez. Así el archivo no importa ni crea servicios (principio D).
+- **`@app.route(ruta, methods=[...])`:** decorador que asocia una URL y un método HTTP a la función que está debajo. Si omites `methods`, solo responde a `GET` (el resto da `405`).
+- **Parámetros de URL:** `"/api/v1/items/<int:item_id>"` captura el número de la URL y lo pasa a la función como argumento `item_id`. Con `<int:...>` un valor no numérico da `404` sin entrar a la función.
+- **Excepciones = respuestas:** los handlers **no** capturan errores de dominio. Dejan subir `NotFoundError`, `InvalidTokenError`, etc.; el manejador de `error_handlers.py` las convierte en JSON con su `status_code`.
 
 **Convenciones:**
-- Una función `register_<entidad>_routes(app, service, guard)` por archivo; recibe todo por parámetro y registra las rutas sobre `app` (no crea ni importa servicios).
-- Prefijo versionado: `/api/v1/<recurso>`.
-- Los parámetros de URL se tipan en la ruta: `"/api/v1/items/<int:item_id>"`; el valor llega como argumento de la función.
-- Una vista devuelve una tupla `(cuerpo, status)`. Códigos: 200 lectura/actualización, 201 creación, 204 sin contenido (`return "", 204`), 400/422 validación, 401, 403, 404, 409.
 
-**Archivos (en `routes/`), en este orden:** `error_handlers.py`, `actor_routes.py`, `authentication_routes.py`, `item_routes.py`, `document_routes.py`.
+- Prefijo versionado: `/api/v1/<recurso>`, escrito en una constante de módulo `_BASE_URL` por archivo.
+- Una vista devuelve una tupla `(cuerpo, status)`. Códigos: 200 lectura/actualización, 201 creación, 204 sin contenido, 400 validación, 401, 403, 404, 409.
+- Se responde con `jsonify(...)`.
 
-**Paso a paso:**
+**Patrón de un handler que recibe body** (se repite en todas las rutas con entrada). Escríbelo en este orden:
 
-1. **`error_handlers.py`:** función `register_error_handlers(app)` que registra tres manejadores:
-   - `AppError` → `jsonify({"error": exc.message}), exc.status_code`.
-   - `pydantic.ValidationError` → 400 con `{"error": "Datos inválidos", "details": exc.errors(include_input=False, include_context=False, include_url=False)}`. **Los tres argumentos por nombre son obligatorios**: sin `include_input=False` la respuesta devuelve lo que escribió el cliente (incluida la contraseña), y sin `include_context=False` un validador propio deja un objeto `ValueError` en la lista y `jsonify` falla con `TypeError: Object of type ValueError is not JSON serializable` (el cliente recibiría un 500 en vez de un 400). Resultado: una lista de diccionarios con `type`, `loc` y `msg`.
-   - `Exception` genérico → registra con `logging` (`logger.exception(...)`) y devuelve 500 con mensaje genérico. **Antes**, si la excepción es `HTTPException`, devolverla tal cual para conservar los 404/405 de Flask.
-2. **`actor_routes.py`:** `register_actor_routes(app, service, guard)`:
+1. `cuerpo = request.get_json()`.
+2. `dto = XDTO.model_validate(cuerpo)`.
+3. `resultado = servicio.metodo(dto)` (con los argumentos que correspondan).
+4. `return jsonify(resultado.model_dump(mode="json")), <status>`.
 
-| Método y ruta | Protección | Entrada | Llama a | Responde |
-|---|---|---|---|---|
-| `POST /api/v1/actors` | **Ninguna** (público; es seguro porque el rol lo fija el servidor) | `ActorCreateDTO` | `service.create` | 201 + `ActorDTO` |
-| `GET /api/v1/actors` | `require_role(Role.ADMIN)` | — | `service.get_all` | 200 + lista |
-| `GET /api/v1/actors/<int:actor_id>` | `require_role(Role.ADMIN)` | — | `service.get_by_id` | 200 |
-| `PUT /api/v1/actors/<int:actor_id>` | `require_authentication` | `ActorUpdateDTO` | `service.update` | 200 |
-| `DELETE /api/v1/actors/<int:actor_id>` | `require_role(Role.ADMIN)` | — | `service.delete` | 204 |
+**Referencias exactas** (verificadas con Flask 3.1 y Pydantic 2.14):
 
-3. **Conectar y probar los usuarios** (primera prueba real de la API). En `app.py`: crear la app, llamar `register_error_handlers(app)` y `register_actor_routes(app, actor_service, guard)`. Ejecutar con `F5` y probar (Postman o `curl`):
-   - `POST /api/v1/actors` con body `{"username": "ana", "password": "secreto123"}` → **201**.
-   - El mismo body otra vez → **409**.
-   - Body con `"role": "admin"` → **400** (campo prohibido).
-4. **`authentication_routes.py`:** `register_authentication_routes(app, service)` (sin guard: son públicas):
-
-| Método y ruta | Entrada | Llama a | Responde |
+| Llamada | Argumentos | Devuelve | Lanza |
 |---|---|---|---|
-| `POST /api/v1/login` | `ActorLoginDTO` | `service.login` | 200 + `TokenDTO` |
-| `POST /api/v1/refresh` | `RefreshTokenDTO` | `service.refresh` | 200 + `TokenDTO` |
-| `POST /api/v1/logout` | `RefreshTokenDTO` | `service.logout` | 204 |
+| `request.get_json()` | ninguno | El body como `dict`/`list` | `415 Unsupported Media Type` si falta `Content-Type: application/json` (incluso con body vacío); `400 Bad Request` si el JSON está mal formado. **No** devuelve `None` |
+| `jsonify(objeto)` | Un `dict` o `list` | Una respuesta JSON | `TypeError` si hay tipos no serializables |
+| `dto.model_dump(mode="json")` | `mode=` **por nombre** | `dict` solo con tipos JSON: `Decimal` sale como texto (`"26.00"`) y `datetime` como ISO 8601 (`"2026-01-15T10:00:00Z"`). Sin `mode="json"`, `jsonify` serializa las fechas en formato HTTP (`"Thu, 15 Jan 2026 ..."`), poco útil | nada |
+| `[d.model_dump(mode="json") for d in lista]` | — | Lista para `jsonify` | — |
+| `return "", 204` | — | Respuesta sin cuerpo | — |
+| `app.register_error_handler(Excepcion, funcion)` | La clase de excepción (posicional) y la función manejadora (posicional) | `None` | — |
 
-   **Probar:** `login` con `ana` → 200 con `access_token` y `refresh_token`; con contraseña mala → 401; `GET /api/v1/actors` con el token de `ana` (rol `user`) → **403**; sin token → **401**.
-5. **`item_routes.py`:** `register_item_routes(app, service, guard)`:
+---
 
-| Método y ruta | Protección | Entrada | Responde |
-|---|---|---|---|
-| `GET /api/v1/items` | `require_authentication` | — | 200 + lista |
-| `GET /api/v1/items/<int:item_id>` | `require_authentication` | — | 200 |
-| `POST /api/v1/items` | `require_role(Role.ADMIN)` | `ItemCreateDTO` | 201 |
-| `PUT /api/v1/items/<int:item_id>` | `require_role(Role.ADMIN)` | `ItemUpdateDTO` | 200 |
-| `DELETE /api/v1/items/<int:item_id>` | `require_role(Role.ADMIN)` | — | 204 |
+### Archivo 1: `routes/error_handlers.py`
 
-   Para probar las rutas de administrador necesitas un admin: haz primero la sección 13.
-6. **`document_routes.py`:** `register_document_routes(app, service, guard)`:
+Crea el archivo vacío dentro de `routes/`. Contiene **una función**, `register_error_handlers`, que le enseña a Flask qué responder cuando una excepción sale de una ruta. Quién la llama: `app.py` (una sola vez, justo después de `app = Flask(__name__)`; sección 12).
 
-| Método y ruta | Protección | Lógica de la ruta | Responde |
-|---|---|---|---|
-| `GET /api/v1/documents` | `require_authentication` | Si `g.current_user["role"] == Role.ADMIN` → `service.get_all()`; si no → `service.get_all_by_actor_id(int(g.current_user["sub"]))` | 200 |
-| `GET /api/v1/documents/<int:document_id>` | `require_authentication` | Admin: `service.get_by_id(id)` (sin `actor_id`); usuario: `service.get_by_id(id, actor_id=int(sub))` | 200 / 404 |
-| `POST /api/v1/documents` | `require_authentication` | `service.create(int(g.current_user["sub"]), DocumentCreateDTO...)`: el `actor_id` sale **del token**, nunca del body | 201 |
+**Qué problema resuelve.** Los servicios y el guard lanzan excepciones (`NotFoundError`, `InvalidTokenError`...), pero Flask, por defecto, responde a cualquier excepción con una página HTML de error 500. Un manejador de errores es una función que dice: "cuando salga **esta** excepción, responde **este** JSON con **este** código HTTP". Gracias a eso, las rutas no tienen `try/except`: lanzan, y el manejador responde.
 
-   No hay `PUT` ni `DELETE`: los documentos son inmutables.
-7. **Conectar todo en `app.py`** y probar cada ruta según la sección 14.
+```
+ Cliente ──petición──► ruta ──► servicio ──► repositorio
+                                                │
+                                      raise NotFoundError()
+                                                │
+ Cliente ◄── 404 {"error": "..."} ◄── manejador de errores ◄──┘
+```
 
-**Errores frecuentes**
+**Cuatro manejadores, del más específico al más general** (Flask siempre elige el de la clase más específica; el orden en que los registres no importa):
 
-| Mensaje / síntoma | Causa probable |
+| Si sale esta excepción... | ...responde | Por qué existe |
+|---|---|---|
+| `AppError` (y todas sus hijas: `NotFoundError`, `InvalidTokenError`...) | El `status_code` y el `message` de la propia excepción | Errores de dominio esperados |
+| `ValidationError` (de Pydantic) | 400 con la lista de campos inválidos | El body no cumple el DTO |
+| `HTTPException` (de Werkzeug) | El código y la descripción que ya trae (404, 405, 415...) | Errores propios de Flask |
+| `Exception` | 500 con mensaje genérico | Cualquier error inesperado |
+
+Por qué hace falta el de `HTTPException`: los 404 y 405 de Flask también son excepciones. Sin este manejador, el de `Exception` los atraparía y los convertiría en 500.
+
+**1. Imports** (con una línea en blanco entre grupos):
+
+Biblioteca estándar:
+
+- `import logging`: para registrar los errores inesperados.
+
+Librerías externas:
+
+- `from flask import Flask, jsonify`: `Flask` solo para tipar el parámetro; `jsonify` construye la respuesta JSON.
+- `from pydantic import ValidationError`: la excepción que lanza Pydantic al validar un DTO.
+- `from werkzeug.exceptions import HTTPException`: base de los errores propios de Flask (404, 405...).
+
+Módulos propios:
+
+- `from exceptions import AppError`: base de las excepciones de dominio (sección 2).
+
+**2. El logger.** Debajo de los imports, sin sangría: `logger = logging.getLogger(__name__)`. Es el objeto con el que se escribe en el log.
+
+**3. La función `register_error_handlers`.**
+
+| Parámetros | Devuelve |
 |---|---|
-| `404` en una ruta que sí registraste | Falta llamar `register_*_routes(app, ...)` en `app.py`, o la URL no coincide (barra final, prefijo) |
-| `415 Unsupported Media Type` | La petición no lleva `Content-Type: application/json` |
-| `405 Method Not Allowed` | La ruta no incluye ese método en `methods=[...]` |
-| `500` con `AttributeError: 'NoneType'...` en `model_validate` | `request.get_json()` devolvió `None` (body vacío o sin `Content-Type`) |
-| Los errores de dominio salen como 500 | No se llamó `register_error_handlers(app)` **antes** de las rutas, o el manejador de `Exception` está capturando antes que el de `AppError` |
-| `TypeError: Object of type X is not JSON serializable` | Se pasó un DTO o un modelo a `jsonify`; hay que usar `dto.model_dump()` (o `[d.model_dump() for d in lista]`) |
-| `AssertionError: ... endpoint function` | Falta `@wraps` en el guard |
+| `app: Flask` | `None` |
+
+Escribe la firma `def register_error_handlers(app: Flask) -> None:`. Todo lo que sigue (pasos 4 a 8) va **dentro** de esta función, con una sangría.
+
+**Estructura del archivo** (cada nivel es una sangría más):
+
+```
+logger = ...                                   ← nivel 0
+def register_error_handlers(app):              ← nivel 0
+│
+├─ def handle_app_error(exc): ...              ← nivel 1  (paso 4)
+├─ def handle_validation_error(exc): ...       ← nivel 1  (paso 5)
+├─ def handle_http_error(exc): ...             ← nivel 1  (paso 6)
+├─ def handle_unexpected_error(exc): ...       ← nivel 1  (paso 7)
+│
+└─ 4 líneas app.register_error_handler(...)    ← nivel 1  (paso 8)
+```
+
+Cada manejadora recibe **un parámetro**, `exc` (la excepción que ocurrió), y devuelve una **tupla de dos elementos**: la respuesta JSON y el código HTTP. Se escriben una por paso.
+
+**4. Manejadora `handle_app_error(exc: AppError)`.** Cuerpo, una sola línea: `return jsonify({"error": exc.message}), exc.status_code`.
+
+| Parte | De dónde sale |
+|---|---|
+| `exc.message` | Atributo `message` de la excepción (lo definiste en la sección 2, paso 3) |
+| `exc.status_code` | Atributo `status_code` de la excepción (404 para `NotFoundError`, 401 para `InvalidTokenError`...) |
+
+**5. Manejadora `handle_validation_error(exc: ValidationError)`.** Cuerpo, en este orden:
+
+1. `detalles = exc.errors(include_input=False, include_context=False, include_url=False)`.
+2. `return jsonify({"error": "Datos inválidos", "details": detalles}), 400`.
+
+Qué es `exc.errors(...)`: devuelve una lista con un diccionario por cada campo inválido (con las claves `type`, `loc` y `msg`). Los **tres argumentos, por nombre**, son obligatorios:
+
+| Argumento | Qué evita si lo pones en `False` |
+|---|---|
+| `include_input` | Que la respuesta devuelva lo que escribió el cliente (por ejemplo, su contraseña) |
+| `include_context` | Que quede un objeto `ValueError` dentro de la lista y `jsonify` falle con `TypeError: Object of type ValueError is not JSON serializable` (el cliente recibiría un 500 en lugar de un 400) |
+| `include_url` | Que cada error lleve un enlace a la documentación de Pydantic |
+
+**6. Manejadora `handle_http_error(exc: HTTPException)`.** Cuerpo, una sola línea: `return jsonify({"error": exc.description}), exc.code`. `description` es el texto y `code` es el número (404, 405, 415...) que Flask ya puso en la excepción.
+
+**7. Manejadora `handle_unexpected_error(exc: Exception)`.** Cuerpo, en este orden:
+
+1. `logger.exception("Error no controlado")`. Escribe en el log el mensaje **y el traceback completo**, para que tú puedas depurar.
+2. `return jsonify({"error": "Error interno"}), 500`. Al cliente solo le llega un mensaje genérico: nunca le muestres detalles internos.
+
+**8. Registrar las cuatro** (después de definirlas, con una sangría, dentro de `register_error_handlers`). Una línea por manejadora, con la forma `app.register_error_handler(ClaseDeExcepcion, funcion)`: **dos argumentos posicionales**, primero la clase y luego la función (sin paréntesis: se pasa la función, no su resultado).
+
+| Línea | Clase | Función |
+|---|---|---|
+| 1 | `AppError` | `handle_app_error` |
+| 2 | `ValidationError` | `handle_validation_error` |
+| 3 | `HTTPException` | `handle_http_error` |
+| 4 | `Exception` | `handle_unexpected_error` |
+
+Si defines una manejadora pero olvidas registrarla, Flask la ignora sin avisar.
+
+**9. Conectarla en `app.py`.**
+
+1. Agrega el import `from routes.error_handlers import register_error_handlers`.
+2. Justo debajo de `app = Flask(__name__)`, escribe `register_error_handlers(app)`. Va **antes** de las rutas.
+
+**Verificación:** en "Validaciones de esta sección" (más abajo), archivo `routes/error_handlers.py`.
+
+---
+
+### Archivo 2: `routes/actor_routes.py`
+
+Crea el archivo vacío. Contiene **una función**, `register_actor_routes`, y dentro de ella **cinco funciones** (una por ruta). Quién la llama: `app.py` (una vez; sección 12).
+
+**Concepto.** Una *ruta* es una función de Python que Flask ejecuta cuando llega una petición a una URL y un método HTTP concretos. Se le asocia con el decorador `@app.route(...)`. Un *guard* es un segundo decorador, escrito debajo, que revisa el token antes de que la función se ejecute (sección 10). La ruta **no** valida contraseñas, no consulta la base de datos ni captura errores: solo traduce HTTP ↔ servicio.
+
+```
+petición HTTP → @app.route → guard (¿token y rol válidos?) → tu función → service.método(...) → jsonify → respuesta
+                                  └─ si falla: lanza excepción → error_handlers.py la convierte en JSON
+```
+
+**Cómo queda la sangría** (todo lo de las cinco rutas va **dentro** de `register_actor_routes`; si las escribes en el margen izquierdo, `app` y `service` no existen y da `NameError`):
+
+```
+imports
+_BASE_URL = ...
+def register_actor_routes(app, service, guard):
+    @app.route(...)            ← 4 espacios
+    def create_actor():        ← 4 espacios
+        cuerpo del handler     ← 8 espacios
+    @app.route(...)
+    def get_all_actors():
+        ...
+```
+
+#### Paso 1. Imports
+
+Librerías externas:
+
+| Import | Quién lo usa |
+|---|---|
+| `from flask import Flask, g, jsonify, request` | `Flask`: solo la anotación del parámetro `app`. `g`: ahí el guard dejó el contenido del token (`g.current_user`); `update_actor` lo lee. `jsonify`: convierte el resultado en respuesta JSON. `request`: da acceso al body (`request.get_json()`) |
+
+Módulos propios:
+
+| Import | Quién lo usa |
+|---|---|
+| `from dtos.actor_dto import ActorCreateDTO, ActorUpdateDTO` | Validan el body de `create_actor` y `update_actor` |
+| `from exceptions import AuthorizationError` | `update_actor` la lanza cuando el actor no es el dueño ni admin (403) |
+| `from roles import Role` | `Role.ADMIN` en los guards y en `update_actor`. Nunca escribas `"admin"` a mano |
+| `from routes.decorators import AuthenticationGuard` | Solo la anotación del parámetro `guard` |
+| `from services.actor_service import ActorService` | Solo la anotación del parámetro `service` |
+
+Error típico: olvidar `g` o `AuthorizationError` → `NameError` al llamar a `PUT`. Olvidar `ActorUpdateDTO` → `NameError: name 'ActorUpdateDTO' is not defined` al llamar a `PUT`.
+
+#### Paso 2. Constante
+
+Escribe `_BASE_URL = "/api/v1/actors"` (en el margen izquierdo, debajo de los imports). Las rutas la usan para no repetir el prefijo.
+
+#### Paso 3. La función contenedora
+
+Escribe `def register_actor_routes(app: Flask, service: ActorService, guard: AuthenticationGuard) -> None:`
+
+| Parámetro | Tipo | De dónde sale |
+|---|---|---|
+| `app` | `Flask` | La crea `app.py` |
+| `service` | `ActorService` | Lo construye `app.py` (sección 9, Archivo 5) |
+| `guard` | `AuthenticationGuard` | Lo construye `app.py` (sección 10) |
+
+Devuelve `None`: no hay `return`. Todo lo que sigue (pasos 4 a 8) va con 4 espacios de sangría, dentro de esta función. Las rutas usan `service` y `guard` **del parámetro**; no importes ni crees otros.
+
+**Regla para los pasos 4 a 8:** cada ruta se escribe **de arriba hacia abajo, línea por línea, en el mismo orden en que aparece en el archivo**: primero `@app.route`, luego el guard (si lleva), luego `def`, luego el cuerpo. Todo con 4 espacios de sangría (el cuerpo, con 8).
+
+#### Paso 4. Ruta `create_actor` (la más simple: no lleva guard)
+
+Es pública a propósito (el actor aún no tiene token) y segura porque el rol lo fija el servidor, no el cliente.
+
+Escribe, en este orden:
+
+1. `@app.route(_BASE_URL, methods=["POST"])`
+2. `def create_actor():` (sin parámetros: no hay nada en la URL)
+3. `cuerpo = request.get_json()` (el JSON enviado)
+4. `dto = ActorCreateDTO.model_validate(cuerpo)` (si es inválido lanza `ValidationError` y el manejador responde 400)
+5. `actor = service.create(dto)`
+6. `return jsonify(actor.model_dump(mode="json")), 201`
+
+#### Paso 5. Ruta `get_all_actors` (solo admin)
+
+Escribe, en este orden:
+
+1. `@app.route(_BASE_URL, methods=["GET"])`
+2. `@guard.require_role(Role.ADMIN)`
+3. `def get_all_actors():`
+4. `actores = service.get_all()` (lista de `ActorDTO`)
+5. `return jsonify([a.model_dump(mode="json") for a in actores]), 200` (hay que convertir cada elemento: `jsonify` no serializa DTOs)
+
+Error típico: invertir las líneas 1 y 2 → la ruta se registra **sin** guard y queda abierta.
+
+#### Paso 6. Ruta `get_actor` (solo admin, con parámetro de URL)
+
+Escribe, en este orden:
+
+1. `@app.route(_BASE_URL + "/<int:actor_id>", methods=["GET"])`
+2. `@guard.require_role(Role.ADMIN)`
+3. `def get_actor(actor_id: int):`
+4. `actor = service.get_by_id(actor_id)` (lanza `NotFoundError` → 404 si no existe)
+5. `return jsonify(actor.model_dump(mode="json")), 200`
+
+El nombre dentro de `<int:...>` (línea 1) y el parámetro (línea 3) deben ser idénticos (`actor_id`); si no, `TypeError` al llamar a la ruta.
+
+#### Paso 7. Ruta `update_actor` (el dueño o un admin)
+
+**Qué problema resuelve.** `require_authentication` solo comprueba que el token es válido; no dice **de quién** es. Sin más, cualquier actor con token podría hacer `PUT /api/v1/actors/<id de otro>` y cambiarle la contraseña. Por eso la ruta compara el actor del token con el `actor_id` de la URL:
+
+| Quién llama | `actor_id` de la URL | Resultado |
+|---|---|---|
+| Ana (`sub` = `"5"`) | `5` (ella misma) | Permitido |
+| Ana (`sub` = `"5"`) | `7` (otro) | 403 |
+| Admin | cualquiera | Permitido |
+
+Dos datos salen de `g.current_user` (el contenido del token, sección 10): `g.current_user["sub"]` es el id del actor **como `str`** (por eso `int(...)`), y `g.current_user["role"]` es su rol. La decisión se toma **en la ruta**, no en el servicio: el servicio no conoce roles ni tokens (mismo criterio que en `document_routes.py`).
+
+Escribe, en este orden:
+
+1. `@app.route(_BASE_URL + "/<int:actor_id>", methods=["PUT"])`
+2. `@guard.require_authentication` (**sin paréntesis**: es un decorador directo, no una fábrica como `require_role`)
+3. `def update_actor(actor_id: int):`
+4. `es_admin = g.current_user["role"] == Role.ADMIN`
+5. `es_dueno = int(g.current_user["sub"]) == actor_id`
+6. `if not es_admin and not es_dueno:` (se lee: "ni admin ni dueño")
+7. Una sangría más adentro: `raise AuthorizationError()` (el manejador de errores responde 403)
+8. Ya fuera del `if`, de vuelta al nivel del cuerpo: `cuerpo = request.get_json()`
+9. `dto = ActorUpdateDTO.model_validate(cuerpo)`
+10. `actor = service.update(actor_id, dto)` (dos argumentos, primero el id)
+11. `return jsonify(actor.model_dump(mode="json")), 200`
+
+Por qué el `if` va **antes** de leer el body: si no tiene permiso, no hay motivo para validar ni tocar nada. Errores frecuentes:
+
+| Síntoma | Causa |
+|---|---|
+| Ana puede cambiar a otro y no recibe 403 | Olvidaste el `if` o el `raise` está al nivel del `if` (sin sangría adentro) |
+| Ana recibe 403 sobre **sí misma** | Compararon `str` con `int`: falta `int(...)` en la línea 5 (`"5" == 5` es `False`) |
+| `NameError: name 'g' is not defined` | Falta `g` en el import de `flask` |
+
+#### Paso 8. Ruta `delete_actor` (solo admin)
+
+Escribe, en este orden:
+
+1. `@app.route(_BASE_URL + "/<int:actor_id>", methods=["DELETE"])`
+2. `@guard.require_role(Role.ADMIN)`
+3. `def delete_actor(actor_id: int):`
+4. `service.delete(actor_id)` (no hay nada que guardar)
+5. `return "", 204` (204 = sin contenido; el cuerpo va vacío)
+
+#### Resumen de rutas (para revisar, no para escribir de aquí)
+
+| Función | URL y método | Guard | Responde |
+|---|---|---|---|
+| `create_actor` | `POST /api/v1/actors` | ninguno | 201 + actor |
+| `get_all_actors` | `GET /api/v1/actors` | `require_role(Role.ADMIN)` | 200 + lista |
+| `get_actor` | `GET /api/v1/actors/<id>` | `require_role(Role.ADMIN)` | 200 |
+| `update_actor` | `PUT /api/v1/actors/<id>` | `require_authentication` + dueño o admin (si no, 403) | 200 |
+| `delete_actor` | `DELETE /api/v1/actors/<id>` | `require_role(Role.ADMIN)` | 204 |
+
+**Verificación:** en "Validaciones de esta sección" (más abajo), archivo `routes/actor_routes.py`.
+
+---
+
+### Archivo 3: `routes/authentication_routes.py`
+
+Crea el archivo vacío. Escribe, de arriba hacia abajo:
+
+**1. Imports:**
+
+Librerías externas:
+
+- `from flask import Flask, jsonify, request`
+
+Módulos propios:
+
+- `from dtos.actor_dto import ActorLoginDTO`
+- `from dtos.auth_dto import RefreshTokenDTO`
+- `from services.authentication_service import AuthenticationService`
+
+**2. Constante:** `_BASE_URL = "/api/v1"`.
+
+**3. Función `register_authentication_routes(app: Flask, service: AuthenticationService) -> None`.** **Sin guard**: las tres rutas son públicas (se llama al `login` precisamente porque aún no hay token, y el refresh token se valida dentro del servicio). Tres funciones:
+
+| Función | Ruta y método | Entrada | Llama a | Responde |
+|---|---|---|---|---|
+| `login` | `POST _BASE_URL/login` | `ActorLoginDTO` | `service.login(dto)` | 200 + `TokenDTO` |
+| `refresh` | `POST _BASE_URL/refresh` | `RefreshTokenDTO` | `service.refresh(dto)` | 200 + `TokenDTO` |
+| `logout` | `POST _BASE_URL/logout` | `RefreshTokenDTO` | `service.logout(dto)` | 204 (`return "", 204`) |
+
+Las tres siguen el patrón de 4 pasos; `logout` no devuelve DTO, solo `"", 204`.
+
+---
+
+### Archivo 4: `routes/item_routes.py`
+
+Crea el archivo vacío. Imports: `Flask, jsonify, request` desde `flask`; `ItemCreateDTO` e `ItemUpdateDTO` desde `dtos.item_dto`; `Role` desde `roles`; `AuthenticationGuard` desde `routes.decorators`; `ItemService` desde `services.item_service`. Constante `_BASE_URL = "/api/v1/items"`.
+
+Función `register_item_routes(app: Flask, service: ItemService, guard: AuthenticationGuard) -> None`, con cinco funciones:
+
+| Función | Ruta y método | Protección | Entrada | Llama a | Responde |
+|---|---|---|---|---|---|
+| `get_all_items` | `GET _BASE_URL` | `guard.require_authentication` | — | `service.get_all()` | 200 + lista |
+| `get_item` | `GET _BASE_URL/<int:item_id>` | `guard.require_authentication` | — | `service.get_by_id(item_id)` | 200 |
+| `create_item` | `POST _BASE_URL` | `guard.require_role(Role.ADMIN)` | `ItemCreateDTO` | `service.create(dto)` | 201 |
+| `update_item` | `PUT _BASE_URL/<int:item_id>` | `guard.require_role(Role.ADMIN)` | `ItemUpdateDTO` | `service.update(item_id, dto)` | 200 |
+| `delete_item` | `DELETE _BASE_URL/<int:item_id>` | `guard.require_role(Role.ADMIN)` | — | `service.delete(item_id)` | 204 |
+
+Los cuerpos se escriben igual que en `actor_routes.py` (Archivo 2, "Cómo se escribe cada ruta").
+
+---
+
+### Archivo 5: `routes/document_routes.py`
+
+Crea el archivo vacío. Imports: `Flask, g, jsonify, request` desde `flask`; `DocumentCreateDTO` desde `dtos.document_dto`; `Role` desde `roles`; `AuthenticationGuard` desde `routes.decorators`; `DocumentService` desde `services.document_service`. Constante `_BASE_URL = "/api/v1/documents"`.
+
+Función `register_document_routes(app: Flask, service: DocumentService, guard: AuthenticationGuard) -> None`, con tres funciones, **todas** con `guard.require_authentication`. Aquí sí se lee `g.current_user` (el contenido del token que guardó el guard):
+
+| Función | Ruta y método | Qué hace, en orden |
+|---|---|---|
+| `get_all_documents` | `GET _BASE_URL` | (1) Si `g.current_user["role"] == Role.ADMIN`: `documentos = service.get_all()`. (2) Si no: `documentos = service.get_all_by_actor_id(int(g.current_user["sub"]))`. (3) Devuelve `jsonify([d.model_dump(mode="json") for d in documentos]), 200` |
+| `get_document` | `GET _BASE_URL/<int:document_id>` | (1) Si es admin: `actor_id = None`. (2) Si no: `actor_id = int(g.current_user["sub"])`. (3) `documento = service.get_by_id(document_id, actor_id)`. (4) Devuelve 200 con el DTO. Un documento ajeno da 404 |
+| `create_document` | `POST _BASE_URL` | (1) `dto = DocumentCreateDTO.model_validate(request.get_json())`. (2) `documento = service.create(int(g.current_user["sub"]), dto)`: el `actor_id` sale **del token**, nunca del body. (3) Devuelve 201 con el DTO |
+
+Aclaraciones:
+
+- **`int(g.current_user["sub"])`:** el `sub` del token es `str` (así se firmó, sección 9); el servicio espera `int`. Sin el `int(...)`, la consulta compara un texto con una columna numérica.
+- **La ruta decide, el servicio no sabe roles:** el `if` del rol está aquí solo para elegir qué argumento pasar.
+- **No hay `PUT` ni `DELETE`:** los documentos son inmutables.
+
+---
+
+### Validaciones de esta sección
+
+#### Archivo 1: `routes/error_handlers.py`
+
+_Paso: 3. Función `register_error_handlers_
+
+**Pruébalo ahora** (todavía sin rutas de dominio). En `app.py`:
+
+1. Agrega `from routes.error_handlers import register_error_handlers`.
+2. Justo debajo de `app = Flask(__name__)`, escribe `register_error_handlers(app)`. Va **antes** de las rutas.
+
+Ejecuta con `F5` y prueba:
+
+| Petición | Respuesta esperada |
+|---|---|
+| `GET /health` | 200 `{"status":"ok"}` |
+| `GET /no-existe` | 404 con `{"error": "..."}` (JSON, no la página HTML de Flask) |
+| `POST /health` | 405 con `{"error": "..."}` |
+
+#### Archivo 2: `routes/actor_routes.py`
+
+_Paso: 3. Función `register_actor_routes_
+
+**Pruébalo ahora.** En `app.py`: agrega `from routes.actor_routes import register_actor_routes` y, tras `register_error_handlers(app)`, `register_actor_routes(app, actor_service, guard)`. Para que exista `guard`, agrega **antes** (después de los servicios): `from routes.decorators import AuthenticationGuard` y `guard = AuthenticationGuard(access_verifier)`. Ejecuta con `F5`:
+
+| # | Petición | Respuesta esperada |
+|---|---|---|
+| 1 | `POST /api/v1/actors` con `{"username":"ana","password":"secreto123"}` | 201 con `id`, `username` = `ana` y `role` = `user`; **sin** `password` |
+| 2 | El mismo body otra vez | 409 con `{"error": "<mensaje de ConflictError>"}` |
+| 3 | Body con `"role": "admin"` añadido | 400 con `{"error": "Datos inválidos", "details": [{"loc": ["role"], "msg": "Extra inputs are not permitted", "type": "extra_forbidden"}]}` (el orden de las claves puede variar; no aparece lo que escribiste) |
+| 4 | `{"username":"x","password":"corta"}` | 400 con `details` que nombran `username` y `password` |
+| 5 | `POST` con el body pero sin el header `Content-Type: application/json` | 415 |
+| 6 | `GET /api/v1/actors` sin header | 401 |
+
+#### Archivo 3: `routes/authentication_routes.py`
+
+_Paso: 3. Función `register_authentication_routes_
+
+**Pruébalo ahora.** En `app.py`: agrega `from routes.authentication_routes import register_authentication_routes` y `register_authentication_routes(app, authentication_service)`. Ejecuta con `F5`:
+
+| # | Petición | Respuesta esperada |
+|---|---|---|
+| 1 | `POST /api/v1/login` con `{"username":"ana","password":"secreto123"}` | 200 con `access_token`, `refresh_token` y `token_type` = `Bearer` |
+| 2 | Contraseña mala | 401 |
+| 3 | Usuario inexistente | 401 con el **mismo** `error` que en la fila 2 |
+| 4 | `GET /api/v1/actors` con `Authorization: Bearer <access_token de ana>` | 403 (rol `user`) |
+| 5 | `GET /api/v1/actors` sin header | 401 |
+| 6 | `POST /api/v1/refresh` con `{"refresh_token": "<el de la fila 1>"}` | 200 con un par nuevo |
+| 7 | La fila 6 otra vez con el mismo refresh token | 401 |
+| 8 | Crea otro actor (`POST /api/v1/actors`, `{"username":"beto","password":"secreto123"}`) y anota su `id` (`<id_beto>`). Luego `PUT /api/v1/actors/<id_beto>` con el access token de ana y `{"password":"nueva12345"}` | 403 (ana no es beto ni admin) |
+| 9 | `PUT /api/v1/actors/<id_de_ana>` con el access token de ana y `{"password":"nueva12345"}` | 200 (puede cambiar la suya) |
+| 10 | `PUT /api/v1/actors/<id_beto>` sin header `Authorization` | 401 |
+| 8 | `POST /api/v1/logout` con el refresh token **nuevo** de la fila 6 | 204 sin cuerpo |
+
+#### Archivo 4: `routes/item_routes.py`
+
+**Pruébalo ahora.** En `app.py`: `from routes.item_routes import register_item_routes` y `register_item_routes(app, item_service, guard)`. Las rutas de administrador necesitan un admin: haz primero la sección 13 y vuelve.
+
+| # | Petición | Respuesta esperada |
+|---|---|---|
+| 1 | `GET /api/v1/items` sin header | 401 |
+| 2 | `GET /api/v1/items` con el access token de `ana` | 200 `[]` |
+| 3 | `POST /api/v1/items` con el token de `ana` | 403 |
+| 4 | `POST /api/v1/items` con el token del admin y `{"name":"Mouse","price":10.5}` | 201 con `id`, `name`, `price` |
+| 5 | `PUT /api/v1/items/<id>` con admin y `{"price":12}` | 200; `name` sin cambios |
+| 6 | `GET /api/v1/items/999999` con cualquier token válido | 404 |
+| 7 | `GET /api/v1/items` usando el **refresh** token como access | 401 |
+| 8 | `DELETE /api/v1/items/<id>` con admin | 204 |
+
+#### Archivo 5: `routes/document_routes.py`
+
+**Pruébalo ahora.** En `app.py`: `from routes.document_routes import register_document_routes` y `register_document_routes(app, document_service, guard)`. Las pruebas completas están en la sección 14.
+
+### Errores frecuentes de toda la sección
+
+| Mensaje / síntoma | Archivo | Causa probable |
+|---|---|---|
+| `404` en una ruta que sí escribiste | Cualquiera | Falta llamar `register_*_routes(app, ...)` en `app.py`, o la URL no coincide (barra final, prefijo `/api/v1`) |
+| `415 Unsupported Media Type` | Rutas con body | La petición no lleva `Content-Type: application/json` |
+| `400` sin `details` y mensaje genérico de Flask | Rutas con body | El JSON está mal formado (comas, comillas) |
+| `405 Method Not Allowed` | Cualquiera | `@app.route` no incluye ese método en `methods=[...]` |
+| Los 404/405 salen como 500 | `error_handlers.py` | Falta el manejador de `HTTPException` |
+| Los errores de dominio salen como 500 | `error_handlers.py` | No se llamó `register_error_handlers(app)` en `app.py`, o la clase registrada no es `AppError` |
+| `TypeError: Object of type ValueError is not JSON serializable` al validar | `error_handlers.py` | Falta `include_context=False` en `errors(...)` |
+| La respuesta de un 400 incluye la contraseña | `error_handlers.py` | Falta `include_input=False` |
+| `TypeError: Object of type XDTO is not JSON serializable` | Cualquiera | Se pasó el DTO directo a `jsonify`: usa `dto.model_dump(mode="json")` |
+| Fechas con formato `Thu, 15 Jan 2026 ...` | Cualquiera | Falta `mode="json"` en `model_dump` |
+| `AssertionError: ... overwriting an existing endpoint function` | Cualquiera | Falta `@wraps` en el guard, o dos funciones de ruta con el mismo nombre en el mismo archivo |
+| La ruta no pide token | Cualquiera | El guard quedó **encima** de `@app.route` (orden invertido) |
+| `500` con `ValueError: invalid literal for int()` en una ruta | `document_routes.py` | `g.current_user` no trae `sub` numérico: revisa el payload en `login` |
 
 ---
 
 ## 12. Composition root (`app.py`): versión final
 
-**Qué es:** el **único** archivo que conoce las clases concretas. Crea las piezas y se las pasa a las capas inferiores (inyección de dependencias).
+**Qué es:** el **único** archivo que conoce las clases concretas. Crea las piezas y se las pasa a las capas inferiores (inyección de dependencias). No contiene lógica de negocio.
 
-Ya lo fuiste construyendo en las secciones 1, 3, 7, 8, 9 y 11. Este es el **orden final** de arriba hacia abajo (si tu `app.py` lo respeta, funciona):
+**Qué vas a hacer:** nada nuevo. `app.py` lo fuiste construyendo en las secciones 1, 3, 7, 8, 9, 10 y 11. Aquí se **revisa el orden** y se comprueba que funciona.
 
-1. Imports.
-2. `load_dotenv()`.
-3. `BASE_DIR` y los helpers `get_int_env` y `read_key`.
-4. Leer variables de entorno (`DATABASE_URL`, rutas de llaves, tiempos de expiración) con los helpers.
-5. `engine = create_db_engine(url)` → `session_factory = create_session_factory(engine)` → `uow_factory = partial(UnitOfWork, session_factory)`.
-6. `hasher`.
-7. Dos pares signer/verifier sobre el mismo par de llaves (access corto, refresh largo).
-8. Servicios (`ItemService`, `ActorService`, `AuthenticationService`, `DocumentService`).
-9. `guard = AuthenticationGuard(access_verifier)`.
-10. `app = Flask(__name__)`.
-11. `register_error_handlers(app)`.
-12. Las rutas: `register_*_routes(...)`.
-13. La ruta `/health`.
-14. `if __name__ == "__main__": app.run(debug=True, use_reloader=False)`.
+**Orden final de arriba hacia abajo** (si tu `app.py` lo respeta, funciona; cada línea indica de qué sección viene):
 
-**Reglas:** el guard recibe **solo** el verificador de access; el servicio de autenticación recibe el firmador de access, y el firmador y verificador de refresh. Así un refresh token no sirve como access token y viceversa. `app.py` no contiene lógica de negocio.
+| # | Bloque | Sección |
+|---|---|---|
+| 1 | Imports (biblioteca estándar, externas, propias) | 1 a 11 |
+| 2 | `load_dotenv()` | 1 |
+| 3 | `BASE_DIR`, `JWT_ISSUER`, `JWT_AUDIENCE` y las funciones `get_int_env` y `read_key` | 7 |
+| 4 | `engine = create_db_engine(os.getenv("DATABASE_URL"))`, `session_factory = create_session_factory(engine)` y `uow_factory = partial(UnitOfWork, session_factory)` | 8 |
+| 5 | `hasher`, `private_key`, `public_key` | 7 |
+| 6 | `access_signer`, `refresh_signer`, `access_verifier`, `refresh_verifier` (dos pares sobre el mismo par de llaves: access corto, refresh largo) | 7 |
+| 7 | Los cuatro servicios: `item_service`, `actor_service`, `authentication_service`, `document_service` | 9 |
+| 8 | `guard = AuthenticationGuard(access_verifier)` | 10 |
+| 9 | `app = Flask(__name__)` | 1 |
+| 10 | `register_error_handlers(app)` | 11 |
+| 11 | `register_actor_routes(app, actor_service, guard)`, `register_authentication_routes(app, authentication_service)`, `register_item_routes(app, item_service, guard)`, `register_document_routes(app, document_service, guard)` | 11 |
+| 12 | La ruta `/health` | 1 |
+| 13 | `if __name__ == "__main__":` y dentro `app.run(debug=True, use_reloader=False)` | 1 |
+
+**Reglas:**
+
+- El guard recibe **solo** el verificador de access; el servicio de autenticación recibe el firmador de access, y el firmador y el verificador de refresh. Así un refresh token no sirve como access token y viceversa.
+- Todo, salvo `app.run`, va a nivel de módulo: así los tests pueden hacer `from app import app` sin arrancar el servidor.
+- `/health` puede quedarse aquí (es habitual en producción para balanceadores y monitores).
+
+### Validaciones de esta sección
+
+#### General
+
+**Verificación:**
+
+1. `python -c "from app import app; print(len(list(app.url_map.iter_rules())))"` desde la raíz debe imprimir `18`: 5 de actores, 3 de autenticación, 5 de ítems, 3 de documentos, `/health` y la ruta `static` que Flask crea sola.
+2. Ejecuta con `F5`: arranca con `Running on http://127.0.0.1:5000` y `GET /health` responde `{"status":"ok"}`.
+
+**Errores frecuentes**
+
+| Mensaje / síntoma | Causa probable |
+|---|---|
+| `NameError: name 'guard' is not defined` | `guard` se crea **después** de usarlo en un `register_*` (orden de la tabla) |
+| `NameError: name 'uow_factory' is not defined` | Los servicios se crean antes que la `uow_factory` |
+| Cantidad de rutas distinta de 18 | Falta algún `register_*` o quedó dentro del `if __name__ == "__main__":` |
+| `ImportError` circular al arrancar | Alguna capa importa de una capa superior (revisa la regla de dependencias de la sección 0) |
 
 ---
 
 ## 13. Bootstrap del primer admin
 
-**Problema:** los usuarios nuevos siempre reciben el rol `user` (el cliente no puede elegirlo). Pero alguien debe ser el primer administrador.
+**Problema:** los actores nuevos siempre reciben el rol `user` (el cliente no puede elegirlo). Pero alguien debe ser el primer administrador. El camino seguro es hacerlo **fuera** de la API.
 
-**Paso a paso (la forma más simple):**
-1. Crear el usuario normalmente con `POST /api/v1/actors` (por ejemplo `admin`).
-2. Abrir `psql` conectado a tu base y promoverlo: `UPDATE actor SET role = 'admin' WHERE username = 'admin';`.
-3. Comprobar: `SELECT username, role FROM actor;`.
-4. **Volver a hacer `login`**: el access token anterior conserva el rol viejo hasta que expire.
+**Antes de empezar:** sección 11 (Archivo 2) terminada y el servidor en marcha.
 
-**Alternativa:** un script aparte (`create_admin.py`) que use `ActorService` y luego fije el rol, ejecutado a mano una sola vez. Nunca exponer una ruta pública que cree admins.
+**Forma más simple (SQL):**
+
+1. Crea el actor normalmente: `POST /api/v1/actors` con `{"username":"admin","password":"clave-segura-123"}`. Responde 201 con `role` = `user`.
+2. Abre `psql` conectado a tu base.
+3. Promuévelo: `UPDATE actor SET role = 'admin' WHERE username = 'admin';`. Debe responder `UPDATE 1`; si dice `UPDATE 0`, el `username` no coincide.
+4. Comprueba: `SELECT username, role FROM actor WHERE username = 'admin';` debe mostrar una fila con `admin` en las dos columnas.
+5. **Vuelve a hacer `login`** con ese actor: el access token anterior conserva el rol viejo hasta que expire (y el refresh ya usado no sirve: usa el par nuevo del `login`).
+6. Comprueba con el access token nuevo: `GET /api/v1/actors` debe responder **200** (con `ana` y `admin` en la lista), no 403.
+
+**Alternativa: script `create_admin.py` en la raíz**, ejecutado a mano una sola vez. Escríbelo en este orden:
+
+1. Imports: `os`, `functools.partial`, `dotenv.load_dotenv`, `infrastructure.db` (`create_db_engine`, `create_session_factory`), `infrastructure.password_hasher.WerkzeugPasswordHasher`, `repositories.unit_of_work.UnitOfWork`, `dtos.actor_dto.ActorCreateDTO`, `services.actor_service.ActorService` y `roles.Role`.
+2. `load_dotenv()`, y crea `engine`, `session_factory` y `uow_factory` como en `app.py`.
+3. `service = ActorService(uow_factory, WerkzeugPasswordHasher())`.
+4. `service.create(ActorCreateDTO(username="admin", password=<la clave>))`. Lee la clave de una variable de entorno o `input()`; nunca la escribas en el archivo.
+5. `with uow_factory() as uow:` y, dentro: `actor = uow.actors.get_by_username("admin")`, `actor.role = Role.ADMIN.value` y `uow.commit()`. Se asigna el atributo directamente porque `role` **no** está en `updatable` del repositorio (a propósito): SQLAlchemy detecta el cambio en el objeto y lo guarda en el `commit`.
+
+**Regla:** nunca expongas una ruta pública que cree administradores.
 
 ---
 
 ## 14. Verificación y orden de pruebas manuales
 
-Usa Postman o Insomnia (más cómodo con JSON). Cada fila: **qué enviar** y **qué debe responder**. Para las rutas protegidas envía el header `Authorization: Bearer <access_token>`.
+**Antes de empezar:**
+
+- Base **vacía** (si hiciste las pruebas anteriores, aplica la limpieza de la sección 9).
+- Servidor en marcha (`F5`) y Postman o Insomnia con una variable para cada token.
+- Para las rutas protegidas, envía el header `Authorization: Bearer <access_token>`.
+- Dos ítems de ejemplo de precio `10.50` y `5.00` (los creas en la fila 11).
+
+Cada fila: **qué enviar** y **qué debe responder**. Hazlas en orden: las siguientes usan datos de las anteriores.
 
 | # | Petición | Respuesta esperada |
 |---|---|---|
 | 1 | `GET /health` | 200 `{"status":"ok"}` |
-| 2 | `POST /api/v1/actors` `{"username":"ana","password":"secreto123"}` | 201 (`ActorDTO` sin `password`) |
+| 2 | `POST /api/v1/actors` `{"username":"ana","password":"secreto123"}` | 201 (`ActorDTO` sin `password`, con `role` = `user`) |
 | 3 | Repetir la 2 | 409 |
-| 4 | `POST /api/v1/actors` con `"role":"admin"` | 400 |
+| 4 | `POST /api/v1/actors` con `"role":"admin"` añadido | 400 |
 | 5 | `POST /api/v1/login` correcto | 200 con `access_token` y `refresh_token` |
 | 6 | `POST /api/v1/login` con contraseña mala **y** con usuario inexistente | 401 con el **mismo** mensaje |
 | 7 | `GET /api/v1/items` sin header | 401 |
-| 8 | `GET /api/v1/items` con el access token | 200 |
+| 8 | `GET /api/v1/items` con el access token de `ana` | 200 `[]` |
 | 9 | `GET /api/v1/items` usando el **refresh** token como access | 401 |
-| 10 | `POST /api/v1/items` con un usuario normal | 403 |
-| 11 | Promover un admin (sección 13), login, `POST /api/v1/items` | 201 |
-| 12 | `POST /api/v1/refresh` con el refresh token | 200 (par nuevo) |
-| 13 | `POST /api/v1/refresh` con el **mismo** refresh otra vez | 401 (y se revocan todos los del usuario) |
-| 14 | `POST /api/v1/logout` con un refresh válido; repetirlo | 204 las dos veces |
-| 15 | `POST /api/v1/documents` con 2 detalles | 201; `total_amount` = suma de montos; `price` igual al del ítem |
-| 16 | `POST /api/v1/documents` con `actor_id`, `total_amount` o `price` en el body | 400 |
-| 17 | Un usuario pide `GET /api/v1/documents/<id>` de otro usuario | 404 |
-| 18 | `GET /api/v1/documents` como admin / como usuario | todas / solo las suyas |
+| 10 | `POST /api/v1/items` con el token de `ana` | 403 |
+| 11 | Promover un admin (sección 13), login, y con su token: `POST /api/v1/items` con `{"name":"A","price":10.5}` y con `{"name":"B","price":5}` | 201 las dos |
+| 12 | `POST /api/v1/refresh` con el refresh token de `ana` | 200 (par nuevo) |
+| 13 | `POST /api/v1/refresh` con el **mismo** refresh otra vez | 401 |
+| 14 | `POST /api/v1/refresh` con el refresh **nuevo** de la fila 12 | 401 (la reutilización revocó todos los del actor) |
+| 15 | Login de `ana` otra vez; `POST /api/v1/logout` con su refresh; repetirlo | 204 las dos veces |
+| 16 | `POST /api/v1/logout` con `{"refresh_token":"abc"}` | 401 |
+| 17 | Como `ana`: `POST /api/v1/documents` con `{"number":"D-001","created_date":"2026-01-15T10:00:00Z","description":"prueba","document_lines":[{"item_id":<A>,"quantity":2},{"item_id":<B>,"quantity":1}]}` | 201; `total_amount` = `"26.00"`; las dos líneas con `price` `"10.50"` y `"5.00"`, `amount` `"21.00"` y `"5.00"`; `actor_id` = el id de `ana` |
+| 18 | La 17 con `"actor_id"`, `"total_amount"` o `"price"` (en una línea) añadido | 400 |
+| 19 | La 17 con `"document_lines": []` | 400 |
+| 20 | La 17 con un `item_id` inexistente | 404 (y `GET /api/v1/documents` como admin sigue mostrando solo 1 documento) |
+| 21 | Cambia el precio del ítem A (admin, `PUT`) y consulta el documento de la 17 | El `price` de la línea sigue siendo `"10.50"` (snapshot) |
+| 22 | Crea un segundo actor `beto`, haz login y pide `GET /api/v1/documents/<id de la 17>` | 404 (no 403) |
+| 23 | `GET /api/v1/documents` como admin / como `ana` / como `beto` | 1 documento / 1 documento / `[]` |
+| 24 | `GET /api/v1/documents/<id>` como admin | 200 |
+| 25 | `PUT` o `DELETE` sobre `/api/v1/documents/<id>` | 405 |
 
-Cuando todo funcione, automatiza con `pytest` (fixtures para app, base de datos de prueba y tokens; el cliente de pruebas se obtiene con `app.test_client()`) y agrega linting (ruff) y tipado (mypy o pyright).
+Cuando todo funcione, automatiza con `pytest` (fixtures para la app, una base de datos de prueba y los tokens; el cliente de pruebas se obtiene con `app.test_client()`) y agrega linting (ruff) y tipado (mypy o pyright).
 
 ---
+
 ## 15. Checklist final de buenas prácticas
 
 - [ ] Ningún servicio importa Flask, Werkzeug ni PyJWT.
@@ -2062,6 +3466,8 @@ Cuando todo funcione, automatiza con `pytest` (fixtures para app, base de datos 
 - [ ] Errores de autenticación genéricos; 404 en lugar de 403 para recursos ajenos.
 - [ ] Cada transacción corresponde a un caso de uso (un `UnitOfWork`).
 - [ ] Roles y tipos de token como `StrEnum`, sin strings sueltos.
+- [ ] Lo que el servidor puede decidir (rol, `actor_id`, totales, precios) nunca se acepta del body.
+- [ ] Los errores de validación no devuelven lo que escribió el cliente.
 - [ ] Nueva entidad = archivos nuevos por capa + una línea en `models/__init__.py`, `UnitOfWork` y `app.py`.
 
 ---
@@ -2077,9 +3483,9 @@ Cuando todo funcione, automatiza con `pytest` (fixtures para app, base de datos 
 6. Protocolos.
 7. Adaptadores (hasher, JWT signer/verifier).
 8. Repositorios + `UnitOfWork`.
-9. Servicios (CRUD → usuarios → autenticación → documentoción).
-10. Guard + manejadores de error.
-11. Rutas.
+9. Servicios (ítems → actores → autenticación → documentos).
+10. Guard de autenticación/autorización.
+11. Manejadores de error + rutas.
 12. `app.py` (composición).
 13. Bootstrap del admin.
 14. Pruebas manuales → tests automáticos.
