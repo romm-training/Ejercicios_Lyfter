@@ -48,8 +48,7 @@ class ContactService:
             updated = uow.contacts.update(
                 contact_id,
                 data.model_dump(
-                    exclude_unset=True,
-                    exclude_none=True
+                    exclude_unset=True
                 )
             )
             uow.commit()

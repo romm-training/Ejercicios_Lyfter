@@ -899,6 +899,18 @@ class DocumentLine(Base):
 | Obligatorio sin restricción | Solo nombre y tipo |
 | Opcional (Update) con restricción | Tipo "X o `None`", y como valor `Field` con `default` en `None` **más** las mismas restricciones del Create |
 | Opcional sin restricción | Tipo "X o `None`" y valor `None` |
+| Opcional en un **Create** (columna que acepta `NULL`, ej. un teléfono) | Igual que en Update: tipo "X o `None`" y `Field` con `default=None` **más** las restricciones |
+
+**Trampa: "acepta `None`" no es lo mismo que "es opcional".** Son dos cosas independientes:
+
+| Declaración del campo | Cliente omite el campo | Cliente envía `null` | Cliente envía `""` (con `min_length=1`) |
+|---|---|---|---|
+| Tipo "X o `None`" **sin** `default` | 400, `Field required` (sigue siendo **obligatorio**) | Aceptado, el valor es `None` | 400, `string_too_short` |
+| Tipo "X o `None`" **con** `default=None` | Aceptado, el valor es `None` | Aceptado, el valor es `None` | 400, `string_too_short` |
+
+- El tipo "X o `None`" solo dice qué valores se aceptan **si el campo viene**. Que pueda **no venir** lo decide `default`.
+- Regla para cada campo de un `Create`: ¿la columna del modelo es `nullable=False`? Entonces es obligatorio (sin `default`). ¿Es `nullable=True`? Entonces es opcional: tipo "X o `None`" **y** `default=None`. Escribir solo el tipo es el error más común.
+- Verificación: `python -c "from dtos.<archivo> import <ClaseCreate>; print(<ClaseCreate>.model_validate({'<campo_obligatorio>': 'x'}))"` sin el campo opcional debe imprimir el DTO con ese campo en `None`; si lanza `ValidationError` con `Field required`, falta `default=None`.
 
 | Tipo del campo | Restricciones válidas |
 |---|---|
@@ -912,7 +924,15 @@ Usar una restricción en un tipo que no le corresponde (por ejemplo `gt` en un t
 - **Se anida** lo que el objeto *contiene* (composición): sin eso el objeto está incompleto. `DocumentDTO` incluye `document_lines: list[DocumentLineDTO]`.
 - **Se referencia solo por id** lo que el objeto *usa* (asociación): `DocumentDTO` lleva `user_id`, `DocumentLineDTO` lleva `item_id`; no se anida un `UserDTO` ni un `ItemDTO`.
 - **`UserDTO` no incluye documentos.** Un usuario es una identidad; sus documentos se consultan aparte (`GET /documents`, filtrado por el token). Incluirlos cargaría todos en cada lectura, puede dar `DetachedInstanceError` (sesión cerrada sin `selectinload`) y crea un ciclo `User → Document → User`.
-- **Todo lo que anides en un DTO debe cargarse en el repositorio** con `selectinload` (sección 8), porque el DTO se construye después de cerrar la sesión.
+- **Todo lo que anides en un DTO debe cargarse en el repositorio** con `selectinload` (sección 8). No hacerlo tiene **dos** síntomas distintos, según dónde construyas el DTO:
+
+  | Dónde se construye el DTO | Qué pasa si el repositorio no carga la relación |
+  |---|---|
+  | **Fuera** del `with` (sesión cerrada) | `DetachedInstanceError`: falla y lo ves |
+  | **Dentro** del `with` (sesión abierta, como hacen los servicios de la sección 9) | **No falla**: SQLAlchemy lanza una consulta extra por cada objeto (problema **N+1**, ver sección 8). Con 100 padres son 101 consultas; funciona, pero lento, y nadie lo avisa |
+
+- **Regla de oro al agregar un campo de relación a un DTO de lectura** (cualquier entidad, no solo la del ejemplo): en el mismo momento, agrega su `selectinload` al `load_options` del repositorio de esa entidad (sección 8). Un campo de relación en el DTO sin su `selectinload` en el repositorio es un defecto, aunque la respuesta salga correcta.
+- Esto aplica a **todo** DTO de lectura que anide algo: si `UserDTO` llevara una lista de hijos, `UserRepository` necesitaría `load_options` con ese `selectinload`. Los tres lugares (modelo, DTO, repositorio) se revisan juntos.
 
 **Archivos que vas a crear (en `dtos/`), en este orden:**
 
@@ -1373,12 +1393,21 @@ Hay dos pares firmante/verificador porque cada uno acepta un solo tipo de token 
 - Sección 2 terminada: `exceptions.py` tiene `NotFoundError` y `ConflictError`.
 - Existe `repositories/__init__.py` (aunque esté vacío). Si falta, los imports `from repositories...` fallan con `ModuleNotFoundError`.
 
-**Cuatro ideas que necesitas para entender el código (léelas una vez):**
+**Cinco ideas que necesitas para entender el código (léelas una vez):**
 
 - **Sesión (`Session`):** la "conversación" con la base de datos. Todo lo que haces con ella (agregar, modificar, borrar) queda **pendiente** hasta que se confirma con `commit()`. Si algo falla, `rollback()` descarta lo pendiente.
 - **`flush` vs `commit`:** `flush()` envía los cambios pendientes a la base (se ejecuta el `INSERT`, se asigna el `id` y se detectan duplicados), pero la transacción sigue abierta y se puede deshacer. `commit()` la confirma. Los repositorios solo hacen `flush`; el `commit` lo decide el servicio.
 - **Unidad de trabajo (`UnitOfWork`):** una transacción = un caso de uso. Abre una sesión nueva al entrar al `with`, entrega los repositorios que comparten esa sesión y, al salir, hace `rollback` si hubo una excepción y cierra la sesión siempre.
 - **Por qué `selectinload`:** al cerrar la sesión, los objetos quedan "desconectados" y leer una relación que no se cargó lanza `DetachedInstanceError`. `selectinload` carga la relación **antes** de cerrar.
+- **El problema N+1 (la consulta extra por cada fila):** por defecto, una relación es *lazy* (perezosa): SQLAlchemy **no** la trae con la consulta principal; la trae **la primera vez que la lees**, con un `SELECT` propio. Si lees la relación de cada objeto de una lista (por ejemplo, al convertir cada padre a su DTO, que anida a sus hijos), son **1 consulta** por la lista **más N consultas** (una por padre). Por eso se llama N+1. No lanza error: solo es lento, y empeora al crecer los datos. Medido con 5 padres y 2 hijos cada uno:
+
+  | Estrategia (en `load_options`) | Consultas | Cómo carga los hijos | Observación |
+  |---|---|---|---|
+  | Ninguna (lazy, el valor por defecto) | **6** (1 + 5) | Un `SELECT` por padre, al leer `padre.hijos` | Con 100 padres serían 101 |
+  | `selectinload(Padre.hijos)` | **2** | Una segunda consulta con `WHERE padre_id IN (...)` para todos los padres | Funciona con `.scalars().all()` tal cual está en `get_all`. **Es la opción de esta guía** |
+  | `joinedload(Padre.hijos)` | **1** | Un `JOIN` en la misma consulta | Con una **lista** de hijos exige llamar `.unique()` en el resultado (antes de `.scalars().all()`); sin eso lanza `InvalidRequestError: The unique() method must be invoked on this Result`. Los métodos heredados de `BaseRepository` no lo llaman, por eso no se usa aquí |
+
+  **Cuándo se define `load_options`:** en el repositorio de **toda** entidad cuyo DTO de lectura anide una relación, sea la entidad que sea. No depende de cuántas entidades haya: es una regla por repositorio. Un repositorio sin relaciones anidadas en su DTO deja `load_options` como está (`()`).
 
 **Reglas de la carpeta `repositories/`:**
 
@@ -1770,6 +1799,17 @@ Módulos propios:
 
 `selectinload(Document.document_lines)` recibe el atributo de relación definido en el modelo (sección 4); el nombre debe coincidir exactamente.
 
+**Este archivo es el molde para cualquier repositorio con relaciones.** Para otra entidad (llámala `Entidad`) cuyo DTO de lectura anide una lista (`hijos`), escribe, en este orden:
+
+1. En los imports, agrega `selectinload` a la línea `from sqlalchemy.orm import Session` (queda `Session, selectinload`). Sin esto: `NameError: name 'selectinload' is not defined`.
+2. Importa el modelo de la entidad (`from models.entidad_model import Entidad`); el atributo se lee de la clase, no de una instancia.
+3. Dentro de la clase, escribe `load_options = (selectinload(Entidad.hijos),)`. La coma final es obligatoria (tupla de un elemento).
+4. Si el DTO anida **dos** relaciones, la tupla lleva dos `selectinload(...)` separados por coma.
+5. No hace falta reescribir `get_all` ni `get_by_id`: el `BaseRepository` ya aplica `*self.load_options` en ambos (Archivo 1), así que quedan cubiertos solos.
+6. Los métodos propios que escribas con su propio `select(...)` (como `get_by_user_id` arriba, o `get_by_username` en `UserRepository`) **no** heredan nada: agrega `.options(*self.load_options)` a cada uno que devuelva entidades que se van a convertir a DTO.
+
+La prueba de que funciona (contar las consultas) está en la sección 9, en las verificaciones de `DocumentService`.
+
 **Pruébalo ahora.** Amplía el script (importa `Document` y `DocumentRepository`):
 
 | # | Qué haces | Resultado esperado |
@@ -1960,6 +2000,9 @@ Cuando termines la sección, borra `check_repositories.py` o agrégalo al `.giti
 | `PendingRollbackError` (subclase de `InvalidRequestError`): "This Session's transaction has been rolled back" | Cualquiera | Se siguió usando la sesión después de un error de `flush`. El `UnitOfWork` debe hacer `rollback` al salir con excepción y abrir una sesión nueva en cada caso de uso |
 | `DetachedInstanceError: Instance ... is not bound to a Session` | Archivo 5 | Se leyó una relación después de cerrar la sesión: falta `load_options` con `selectinload`, o se convirtió a DTO fuera del `with` |
 | `TypeError: ... argument after * must be an iterable, not Load` | Archivo 5 | Falta la coma final en `load_options = (selectinload(...),)`: sin ella no es una tupla |
+| Todo funciona pero la lista tarda y, con `echo=True`, se ven muchos `SELECT ... WHERE ... = %(param_1)s` casi idénticos | Archivos 2 a 5 | Problema N+1: el DTO anida una relación y el repositorio de esa entidad no define `load_options` con `selectinload`; cada fila dispara su propia consulta |
+| `InvalidRequestError: The unique() method must be invoked on this Result, as it contains results that include joined eager loads against collections` | Archivo 1 o 5 | Se usó `joinedload` sobre una lista de hijos sin `.unique()`. Cámbialo por `selectinload` |
+| `selectinload` no tiene efecto en un método propio | Archivos 3 a 5 | Ese método hace su propio `select(...)` sin `.options(*self.load_options)` |
 | `MultipleResultsFound` | Archivos 3 y 4 | Hay filas duplicadas en una columna que debería ser `unique` (revisa el modelo y las migraciones) |
 | `ArgumentError: Could not parse SQLAlchemy URL` | Archivo 7 | `DATABASE_URL` vacía o con formato inválido (sección 3) |
 
@@ -2610,6 +2653,17 @@ _Paso: 7. Método `create`_
 8. `document_service.get_by_id(doc.id, user_id=user_id + 1000)` dentro de `try/except NotFoundError` → imprime `NotFoundError`.
 9. `document_service.get_by_id(doc.id).id == doc.id` (sin `user_id`, como administrador) → `True`.
 10. `len(document_service.get_all_by_user_id(user_id))` → `1`; con `user_id + 1000` → `0`.
+11. **Prueba del problema N+1** (confirma que `DocumentRepository.load_options` hace su trabajo). Agrega el import `from sqlalchemy import event`.
+    1. Crea un segundo documento con `document_service.create(user_id, DocumentCreateDTO(number="D-002", created_date=datetime.now(timezone.utc), description="n+1", document_lines=[DocumentLineCreateDTO(item_id=a_id, quantity=1)]))`. Ahora hay **2 padres** con líneas.
+    2. Crea la lista `consultas = []`.
+    3. Define una función `contar(*args)` que haga `consultas.append(1)`; la lista cuenta cuántas veces se ejecuta una sentencia SQL.
+    4. Regístrala con `event.listen(engine, "before_cursor_execute", contar)`. El evento `before_cursor_execute` se dispara antes de **cada** sentencia SQL que el engine envía a la base; `contar` recibe varios argumentos y los ignora (por eso lleva `*args`).
+    5. Vacía la lista: `consultas.clear()`.
+    6. Ejecuta `documentos = document_service.get_all()`.
+    7. Imprime `len(consultas)` → `2` (una consulta de documentos y **una sola** para las líneas de los dos, gracias a `selectinload`).
+    8. Imprime `len(documentos)` → `2` y `[len(d.document_lines) for d in documentos]` → `[2, 1]` (el orden de las filas puede variar).
+    9. **Para ver el problema real:** en el script, antes del paso 5, escribe `DocumentRepository.load_options = ()` (importa `DocumentRepository` desde `repositories.document_repository`); repite los pasos 5 a 7. Ahora `len(consultas)` imprime `3` (1 + una por cada documento) **y la lista sigue saliendo correcta**: así de silencioso es el N+1. Con 100 documentos serían 101.
+    10. **Restaura** el valor original (borra esa línea o reinicia el script) para no dejar el repositorio sin carga anticipada en las pruebas siguientes.
 
 _Paso: 7. Método `create`_
 
@@ -2641,6 +2695,7 @@ _Paso: 2. Debajo de `uow_factory`**_
 | `ImportError: cannot import name 'InvalidCredentialsError' from 'exceptions'` | `authentication_service.py` | La clase no existe en `exceptions.py` o se escribió con otro nombre (sección 2, paso 3) |
 | `ImportError: cannot import name 'access_signer' from 'app'` | `check_services.py` | Esas variables viven dentro del `if` de `app.py`: créalas en el script (ver Archivo 3, verificación) |
 | `get_by_id` de otro usuario devuelve datos | `document_service.py` | Falta la comparación con `user_id` o la ruta pasó `user_id=None` a un usuario normal |
+| `len(consultas)` da más de 2 al listar con relaciones anidadas | Servicios de cualquier entidad | El repositorio de esa entidad no define `load_options` con `selectinload` (N+1, sección 8); cada padre lanza su propia consulta |
 
 ---
 
@@ -3737,10 +3792,74 @@ _Paso: 3. Función `register_authentication_routes_
 
 **Pruébalo ahora.** En `app.py`: `from routes.document_routes import register_document_routes` y, dentro del `if` y encima de `app.run(...)`, `register_document_routes(app, document_service, guard)`. Las pruebas completas están en la sección 14.
 
+### Patrón: recurso con dueño que se edita y se borra (`PUT` / `DELETE`)
+
+`Document` es inmutable, pero casi cualquier otra entidad con dueño (contactos, direcciones, pedidos...) se edita y se borra. Este patrón sirve para **todas**, sea cual sea su nombre: llámala `Recurso` (su tabla tiene una columna `user_id` con el dueño). Se implementa en dos archivos que deben decir **lo mismo** (servicio, sección 9; rutas, esta sección).
+
+**Paso 0. Decide la tabla de permisos antes de programar.** Una fila por operación; nada se "da por entendido":
+
+| Operación | Dueño | Admin | Otro usuario normal |
+|---|---|---|---|
+| Leer uno (`GET`) | Sí | Sí, de cualquiera | 404 |
+| Editar (`PUT`) | Sí | **Se decide aquí** (sí o no) | 404 |
+| Borrar (`DELETE`) | Sí | **Se decide aquí** (sí o no) | 404 |
+
+- La columna "Admin" no se asume: sale del requisito del ejercicio. Si el requisito dice que el admin administra los datos de todos, es "sí" en las tres filas; si dice que solo ve, "no" en `PUT`. Si el requisito no lo dice, pregúntalo antes de escribir.
+- Un recurso ajeno da **404** y no 403, para no revelar que existe (igual que `get_document`).
+- Esta guía deja a `admin` con "sí" en las tres filas. Si tu tabla dice "no" en alguna, esa operación **no** pasa `None` para el admin: pasa también su propio `sub` (así se comporta como cualquier dueño) o la ruta lleva `require_role`.
+
+**Paso 1. Servicio: método `update(self, recurso_id: int, data: RecursoUpdateDTO, user_id: int | None = None) -> RecursoDTO`.** Escríbelo con la misma regla que `get_by_id`:
+
+1. Abre `with self._uow_factory() as uow:`.
+2. `recurso = uow.recursos.get_by_id(recurso_id)` (lanza `NotFoundError` si no existe).
+3. `if user_id is not None and recurso.user_id != user_id:` y, una sangría más adentro, `raise NotFoundError()`. `user_id=None` significa "no compruebes el dueño" (lo usa el admin); el servicio **no conoce roles**.
+4. `actualizado = uow.recursos.update(recurso_id, data.model_dump(exclude_unset=True))`.
+5. `uow.commit()`.
+6. `return RecursoDTO.model_validate(actualizado)` (dentro del `with`).
+
+**Paso 2. Servicio: método `delete(self, recurso_id: int, user_id: int | None = None) -> None`.**
+
+1. Abre el `with`.
+2. `recurso = uow.recursos.get_by_id(recurso_id)`.
+3. Misma comparación del paso 1.3.
+4. `uow.recursos.delete(recurso_id)`.
+5. `uow.commit()`.
+
+**Por qué la comprobación va en el servicio y no en la ruta:** si la ruta pregunta "¿es tuyo?" con una llamada y luego llama a `update` con otra, hay dos transacciones separadas, y cualquier ruta nueva que olvide la pregunta deja el hueco abierto. Con la comparación dentro del servicio, **ningún** camino puede saltársela.
+
+**Paso 3. Ruta `update_recurso` (`PUT /api/v1/recursos/<int:recurso_id>`).** Decoradores: `@app.route(..., methods=["PUT"])` y `@guard.require_authentication` (**no** `require_role`: los dueños también entran).
+
+1. Si `g.current_user["role"] == Role.ADMIN`: `user_id = None`.
+2. `else:` (misma columna que el `if`): `user_id = int(g.current_user["sub"])`.
+3. `req = request.get_json()`.
+4. `data = RecursoUpdateDTO.model_validate(req)`.
+5. `recurso = service.update(recurso_id, data, user_id)`.
+6. `return jsonify(recurso.model_dump(mode="json")), 200`.
+
+**Paso 4. Ruta `delete_recurso` (`DELETE`).** Mismos decoradores y los mismos pasos 1 y 2 del paso 3; luego:
+
+1. `service.delete(recurso_id, user_id)`.
+2. **`return "", 204`**. No lo omitas: la función sin `return` devuelve `None`, Flask lanza `TypeError: The view function for 'delete_recurso' did not return a valid response. The function either returned None or ended without a return statement.` y el cliente recibe un **500 aunque el borrado ya se hizo y está confirmado** (el `commit` ocurrió dentro del servicio, antes del error). Toda ruta, también las que "no devuelven nada", termina en `return`.
+
+**Verificación** (con dos usuarios normales `ana` y `beto`, un admin, y un recurso de `ana`):
+
+| # | Qué haces | Resultado esperado |
+|---|---|---|
+| 1 | `PUT` del recurso de `ana` con su token | 200 con los datos cambiados |
+| 2 | `PUT` del mismo recurso con el token de `beto` | 404; el dato **no** cambió |
+| 3 | `PUT` con el token del admin | 200 (si tu tabla del paso 0 dice "sí") |
+| 4 | `PUT` sin token | 401 |
+| 5 | `DELETE` del recurso con el token de `beto` | 404; el recurso sigue existiendo |
+| 6 | `DELETE` con el token de `ana` | 204 sin cuerpo; un `GET` posterior da 404 |
+| 7 | `DELETE` con el token del admin sobre un recurso de `ana` (créalo de nuevo) | 204 (si tu tabla dice "sí") |
+
 ### Errores frecuentes de toda la sección
 
 | Mensaje / síntoma | Archivo | Causa probable |
 |---|---|---|
+| `500` con `TypeError: The view function for '...' did not return a valid response` aunque el dato sí se borró/cambió | Cualquier ruta (típico: `DELETE`) | Falta el `return` al final de la función de la ruta (`return "", 204`) |
+| Un usuario normal edita o borra datos de otro | Rutas y servicios del recurso con dueño | La ruta pasó `user_id=None` a un usuario normal, o el servicio no compara `recurso.user_id` con `user_id` |
+| El admin no puede editar/borrar (o sí puede y no debería) | Rutas del recurso con dueño | La rama del admin no coincide con la tabla del paso 0: revisa qué `user_id` pasa cada rol |
 | `404` en una ruta que sí escribiste | Cualquiera | Falta llamar `register_*_routes(app, ...)` en `app.py`, o la URL no coincide (barra final, prefijo `/api/v1`) |
 | `415 Unsupported Media Type` | Rutas con body | La petición no lleva `Content-Type: application/json` |
 | `400` sin `details` y mensaje genérico de Flask | Rutas con body | El JSON está mal formado (comas, comillas) |

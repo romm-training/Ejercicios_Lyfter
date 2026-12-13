@@ -49,3 +49,4 @@ def register_user_routes(
     @guard.require_role(Role.ADMIN)
     def delete_user(user_id: int):
         service.delete(user_id)
+        return "", 204

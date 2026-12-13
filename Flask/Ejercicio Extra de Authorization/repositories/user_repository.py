@@ -1,5 +1,5 @@
 from sqlalchemy import select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, selectinload
 
 from exceptions import NotFoundError
 from models.user_model import User
@@ -7,6 +7,7 @@ from repositories.base_repository import BaseRepository
 
 class UserRepository(BaseRepository[User]):
     updatable = frozenset({"username", "password"})
+    load_options = (selectinload(User.contacts),)
 
     def __init__(self, session: Session):
         self._session = session

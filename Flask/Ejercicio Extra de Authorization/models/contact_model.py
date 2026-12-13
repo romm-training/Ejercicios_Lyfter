@@ -18,15 +18,15 @@ class Contact(Base):
         nullable=False,
         index=True
     )
-    name: Mapped[String] = mapped_column(
+    name: Mapped[str] = mapped_column(
         String(100),
         nullable=False
     )
-    phone: Mapped[String] = mapped_column(
+    phone: Mapped[str | None] = mapped_column(
         String(50),
         nullable=True
     )
-    email: Mapped[String] = mapped_column(
+    email: Mapped[str | None] = mapped_column(
         String(100),
         nullable=True
     )

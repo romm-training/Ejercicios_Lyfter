@@ -49,15 +49,11 @@ def register_contact_routes(
     @app.route(_BASE_URL + "/<int:contact_id>", methods=["PUT"])
     @guard.require_authentication
     def update_contact(contact_id: int) -> ContactDTO:
-        if g.current_user["role"] == Role.ADMIN:
-            user_id = None
-        else:
-            user_id = int(g.current_user["sub"])
-
-        if user_id is not None:
-            contact = service.get_by_id(contact_id)
-            if contact.user_id != user_id:
-                raise AuthorizationError()
+        user_id = int(g.current_user["sub"])
+    
+        contact = service.get_by_id(contact_id)
+        if contact.user_id != user_id:
+            raise AuthorizationError()
 
         req = request.get_json()
         data = ContactUpdateDTO.model_validate(req)
@@ -65,7 +61,7 @@ def register_contact_routes(
         return jsonify(contact.model_dump(mode="json")), 200
 
     @app.route(_BASE_URL + "/<int:contact_id>", methods=["DELETE"])
-    @guard.require_role(Role.ADMIN)
+    @guard.require_authentication
     def delete_contact(contact_id: int) -> None:
         if g.current_user["role"] == Role.ADMIN:
             service.delete(contact_id, None)

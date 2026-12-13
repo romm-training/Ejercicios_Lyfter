@@ -6,8 +6,8 @@ class ContactDTO(ReadBaseDTO):
     id: int
     user_id: int
     name: str
-    phone: str
-    email: str
+    phone: str | None
+    email: str | None
 
 class ContactCreateDTO(InputBaseDTO):
     name: str = Field(
@@ -16,23 +16,28 @@ class ContactCreateDTO(InputBaseDTO):
     )
     phone: str | None = Field(
         min_length = 1,
-        max_length = 50
+        max_length = 50,
+        default=None
     )
     email: str | None = Field(
         min_length = 1,
-        max_length = 100
+        max_length = 100,
+        default=None
     ) 
 
 class ContactUpdateDTO(InputBaseDTO):
-    name: str | None = Field(
+    name: str = Field(
         min_length = 1,
-        max_length = 100
+        max_length = 100,
+        default=None
     )
     phone: str | None = Field(
         min_length = 1,
-        max_length = 50
+        max_length = 50,
+        default=None
     )
     email: str | None = Field(
         min_length = 1,
-        max_length = 100
+        max_length = 100,
+        default=None
     ) 

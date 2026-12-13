@@ -6,7 +6,7 @@ from models.contact_model import Contact
 from repositories.base_repository import BaseRepository
 
 class ContactRepository(BaseRepository[Contact]):
-    updatable = frozenset({"phone","email"})
+    updatable = frozenset({"name", "phone","email"})
 
     def __init__(self, session: Session):
         self._session = session
